@@ -38,7 +38,7 @@ function response(failed: boolean, errorText = 'API error (502): {"retry_after":
 
 async function setup(t: TestContext, extension: ExtensionFactory, options: {
   maxRetries?: number; http?: boolean; config?: unknown; delayMs?: number; retryAfter?: number;
-  ui?: boolean; rawBody?: boolean; repeatMessageEnd?: boolean; errorText?: string; failures?: number;
+  ui?: boolean; rawBody?: boolean; repeatMessageEnd?: boolean | (() => void); errorText?: string; failures?: number;
 } = {}) {
   const directory = mkdtempSync(join("/var/tmp", "pi-retry-lifecycle-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
@@ -103,6 +103,7 @@ async function setup(t: TestContext, extension: ExtensionFactory, options: {
               const input = args[0] as { message: { role: string; stopReason?: string } };
               if (input.message.role === "assistant" && input.message.stopReason === "error") {
                 await sleep(100);
+                if (typeof options.repeatMessageEnd === "function") options.repeatMessageEnd();
                 await handler(...args);
               }
               return result;
@@ -244,6 +245,48 @@ test("Devin cooldown delays the provider request and counts native backoff", { t
   assert.ok(interval < 1350, `native and Devin waits were added: ${interval}ms`);
   assert.ok(statuses.some((value) => value?.includes("Retry cooldown")));
   assert.equal(statuses.at(-1), undefined);
+});
+
+test("new Devin failures with the same elapsed clock each get a countdown within Pi's retry budget", { timeout: 5000 }, async (t) => {
+  const start = Date.parse("2026-11-28T06:17:05Z");
+  const since = performance.now();
+  t.mock.method(Date, "now", () => start + Math.floor(performance.now() - since));
+  const failures: number[] = [];
+  const { session, requests, statuses } = await setup(t, (pi) => {
+    pi.on("message_end", (event) => {
+      if (event.message.role === "assistant" && event.message.stopReason === "error") failures.push(performance.now());
+    });
+  }, {
+    errorText: devinCooldownText.replace("1 second.", "1 second (at 06:16 UTC)."),
+    maxRetries: 2, failures: 3, ui: true,
+  });
+  await session.prompt("Retry the same cooldown only within the native budget.");
+  assert.equal(requests.length, 3);
+  assert.equal(failures.length, 3);
+  for (let i = 1; i < requests.length; i++) {
+    assert.ok(requests[i] - failures[i - 1] >= 999, `retry ${i} did not wait for its own countdown`);
+  }
+  assert.equal(statuses.filter((value) => value?.includes("Retry cooldown")).length, 2);
+  assert.equal(statuses.at(-1), undefined);
+});
+
+test("a duplicate Devin failure crossing the minute end keeps its original wait", { timeout: 5000 }, async (t) => {
+  let wallTime = Date.parse("2026-11-28T06:16:59.500Z");
+  t.mock.method(Date, "now", () => wallTime);
+  let failedAt = 0;
+  const { session, requests } = await setup(t, (pi) => {
+    pi.on("message_end", (event) => {
+      if (event.message.role === "assistant" && event.message.stopReason === "error") failedAt = performance.now();
+    });
+  }, {
+    errorText: devinCooldownText.replace("1 second.", "0 minutes (at 06:16 UTC)."),
+    // Cross the wall-clock boundary while the original monotonic wait is still pending.
+    repeatMessageEnd: () => { wallTime = Date.parse("2026-11-28T06:17:00Z"); },
+  });
+  await session.prompt("Keep the initial deadline despite a duplicate failure.");
+  assert.equal(requests.length, 2);
+  const interval = requests[1] - failedAt;
+  assert.ok(interval >= 499, `duplicate cleared the original wait: ${interval}ms`);
 });
 
 test("queued fresh input has an observable message boundary before its own request", async (t) => {

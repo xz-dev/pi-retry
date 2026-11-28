@@ -396,9 +396,9 @@ test("server hints require valid JSON numbers and do not establish retry eligibi
   assert.equal(selectWaitMs(marked, included, true), 100);
 });
 
-test("Devin cooldown uses its reported UTC deadline rather than the rounded duration", (t) => {
+test("Devin cooldown uses the end of the reported UTC minute rather than the rounded duration", (t) => {
   t.mock.method(Date, "now", () => Date.parse("2026-11-28T03:59:40Z"));
-  assert.equal(selectWaitMs(gatewayError(devinCooldown), includeOnly, true), 980_000);
+  assert.equal(selectWaitMs(gatewayError(devinCooldown), includeOnly, true), 1_040_000);
 });
 
 test("Devin cooldown prefers the upstream text over both the message and the gateway timer", (t) => {
@@ -412,18 +412,24 @@ test("Devin cooldown prefers the upstream text over both the message and the gat
       "Your limit will reset in 57 minutes (at 12:01 UTC).",
     message: "Reached free model rate limit. Your limit will reset in 5 minutes.",
   } };
-  assert.equal(selectWaitMs(gatewayError(body), includeOnly, true), 3_420_000);
+  assert.equal(selectWaitMs(gatewayError(body), includeOnly, true), 3_480_000);
   body.error.last_upstream_error = "Reached free model rate limit. Your limit will reset in a while.";
   assert.equal(selectWaitMs(gatewayError(body), includeOnly, true), 300_000);
 });
 
 for (const [hint, observedAt, expected] of [
+  ["1 minute (at 06:16 UTC)", "2026-11-28T06:15:50Z", 70_000],
+  ["1 minute (at 06:16 UTC)", "2026-11-28T06:16:30Z", 30_000],
+  ["1 minute (at 06:16 UTC)", "2026-11-28T06:17:05Z", 60_000],
+  ["16 seconds (at 08:01 UTC)", "2026-11-28T08:00:50Z", 16_000],
+  ["16 seconds (at 08:01 UTC)", "2026-11-28T08:01:50Z", 16_000],
+  ["16 seconds (at 08:01 UTC)", "2026-11-28T08:02:00Z", 16_000],
   ["24 seconds (at 13:31 UTC)", "2026-11-28T13:31:05Z", 24_000],
-  ["90 seconds (at 13:31 UTC)", "2026-11-28T13:30:50Z", 10_000],
-  ["18 minutes (at 00:01 UTC)", "2026-11-22T23:43:00Z", 1_080_000],
-  ["18 minutes (at Nov 23 00:01 UTC)", "2026-11-22T23:43:00Z", 1_080_000],
-  ["3 minutes (at Jan 1 00:01 UTC)", "2026-12-31T23:58:00Z", 180_000],
-  ["17 minutes (at 04:16 UTC)", "2026-11-28T04:17:00Z", 0],
+  ["90 seconds (at 13:31 UTC)", "2026-11-28T13:30:50Z", 70_000],
+  ["18 minutes (at 00:01 UTC)", "2026-11-22T23:43:00Z", 1_140_000],
+  ["18 minutes (at Nov 23 00:01 UTC)", "2026-11-22T23:43:00Z", 1_140_000],
+  ["3 minutes (at Jan 1 00:01 UTC)", "2026-12-31T23:58:00Z", 240_000],
+  ["17 minutes (at 04:16 UTC)", "2026-11-28T04:17:00Z", 1_020_000],
   ["1 hour 48 minutes", "2026-11-28T10:00:00Z", 6_480_000],
   ["1 hour 48 minutes (at 24:01 UTC)", "2026-11-28T10:00:00Z", 6_480_000],
   ["1 minute 1 second (at Feb 30 12:30 UTC)", "2026-02-28T10:00:00Z", 61_000],
@@ -449,7 +455,7 @@ test("Devin cooldown stays below existing user and structured server hints, incl
   assert.equal(selectWaitMs(stamped, includeOnly, true), 60_000);
   assert.equal(selectWaitMs(gatewayError({ ...devinCooldown, retry_after: 0 }), includeOnly, true), 0);
   for (const retry_after of ["60", -1, null, 1e300]) {
-    assert.equal(selectWaitMs(gatewayError({ ...devinCooldown, retry_after }), includeOnly, true), 980_000);
+    assert.equal(selectWaitMs(gatewayError({ ...devinCooldown, retry_after }), includeOnly, true), 1_040_000);
   }
 });
 

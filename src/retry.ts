@@ -177,9 +177,11 @@ function devinResetWaitMs(text: string, observedAt: number): number | undefined 
   const projected = observedAt + waitMs;
   const utcMinute = closestUtcMinute(reset?.[2], projected);
   if (utcMinute === undefined) return waitMs;
-  // A seconds hint refines this minute, but cannot move an explicit cutoff to a different minute.
-  if (seconds !== undefined && projected >= utcMinute && projected < utcMinute + MINUTE_MS) return waitMs;
-  return Math.max(0, utcMinute - observedAt);
+  const minuteEnd = utcMinute + MINUTE_MS;
+  if (observedAt >= minuteEnd) return waitMs;
+  // Keep seconds when the observation or its projection falls in the reported minute.
+  if (seconds !== undefined && (observedAt >= utcMinute || (projected >= utcMinute && projected < minuteEnd))) return waitMs;
+  return minuteEnd - observedAt;
 }
 
 function isErrorObject(body: unknown): body is Record<string, unknown> {
@@ -288,10 +290,10 @@ export default function retry(pi: ExtensionAPI, agentDir = getAgentDir()): void 
     const replacement = normalizeContextOverflow(event.message, config.compact) ??
       classifyError(event.message, config, settings.enabled, settings.nonRetryableErrorPatterns);
     const message = replacement ?? event.message;
-    const waitMs = selectWaitMs(message, config, settings.enabled, settings.nonRetryableErrorPatterns, observedAt);
-    if (waitMs === undefined || waitMs === 0) pending = undefined;
-    else if (!pending || !sameFailure(message, pending.message)) {
-      pending = { message, waitMs, since, sessionId: ctx.sessionManager.getSessionId() };
+    if (!pending || !sameFailure(message, pending.message)) {
+      const waitMs = selectWaitMs(message, config, settings.enabled, settings.nonRetryableErrorPatterns, observedAt);
+      pending = waitMs === undefined || waitMs === 0 ? undefined :
+        { message, waitMs, since, sessionId: ctx.sessionManager.getSessionId() };
     }
     if (replacement) return { message: replacement };
   });
