@@ -140,11 +140,72 @@ export function classifyError(
   return { ...message, errorMessage: `${message.errorMessage}${RETRY_HINT}` };
 }
 
+const MINUTE_MS = 60_000;
+const UTC_MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+
+function closestUtcMinute(clock: string | undefined, projected: number): number | undefined {
+  const parts = /^(?:([a-z]{3})\s+(\d{1,2})\s+)?(\d{2}):(\d{2})\s+UTC$/i.exec(clock?.trim() ?? "");
+  if (!parts) return;
+  const [, monthName, monthDay, hours, minutes] = parts;
+  if (Number(hours) > 23 || Number(minutes) > 59) return;
+
+  const date = new Date(projected);
+  const month = monthName ? UTC_MONTHS.indexOf(monthName.toLowerCase()) : date.getUTCMonth();
+  if (month < 0) return;
+  const day = monthName ? Number(monthDay) : date.getUTCDate();
+  let closest: number | undefined;
+  for (const offset of [-1, 0, 1]) {
+    const candidate = Date.UTC(date.getUTCFullYear() + (monthName ? offset : 0), month,
+      day + (monthName ? 0 : offset), Number(hours), Number(minutes));
+    if (!Number.isFinite(candidate) || (monthName && new Date(candidate).getUTCMonth() !== month)) continue;
+    if (closest === undefined || Math.abs(candidate - projected) < Math.abs(closest - projected)) closest = candidate;
+  }
+  return closest;
+}
+
+function devinResetWaitMs(text: string, observedAt: number): number | undefined {
+  if (!/\breached free model rate limit\b/i.test(text)) return;
+  const reset = /\byour limit will reset in\s+((?:[^.()]|\.(?=\d))+)(?:\(\s*at\s+([^)]*)\))?/i.exec(text);
+  const duration = reset?.[1].trim();
+  if (!duration) return;
+  const parts = /^(?:(\d+)\s+hours?(?:\s+|$))?(?:(\d+)\s+minutes?(?:\s+|$))?(?:(\d+)\s+seconds?)?$/i.exec(duration);
+  if (!parts) return;
+  const [, hours, minutes, seconds] = parts;
+  const waitMs = (Number(hours ?? 0) * 60 + Number(minutes ?? 0)) * MINUTE_MS + Number(seconds ?? 0) * 1000;
+  if (!Number.isSafeInteger(waitMs)) return;
+
+  const projected = observedAt + waitMs;
+  const utcMinute = closestUtcMinute(reset?.[2], projected);
+  if (utcMinute === undefined) return waitMs;
+  // A seconds hint refines this minute, but cannot move an explicit cutoff to a different minute.
+  if (seconds !== undefined && projected >= utcMinute && projected < utcMinute + MINUTE_MS) return waitMs;
+  return Math.max(0, utcMinute - observedAt);
+}
+
+function isErrorObject(body: unknown): body is Record<string, unknown> {
+  return body !== null && typeof body === "object" && !Array.isArray(body);
+}
+
+function devinCooldownWaitMs(message: AssistantMessage, prefix: string, body: Record<string, unknown>, observedAt: number): number | undefined {
+  if (!/(?:\bAPI error\s*\(429\)\s*:|^(?:Error:\s*)?(?:HTTP\s+)?429\s*:?)\s*$/i.test(prefix)) return;
+  const error = body.code !== "model_cooldown" && isErrorObject(body.error) ? body.error : body;
+  if (error.code !== "model_cooldown") return;
+
+  const isDevin = [error.provider, message.provider].some((provider) => typeof provider === "string" && /^devin$/i.test(provider)) ||
+    [error.model, message.model].some((model) => typeof model === "string" && /^devin\/.+/i.test(model));
+  for (const text of [error.last_upstream_error, error.message]) {
+    if (typeof text !== "string" || !(isDevin || /\bdevin (?:upstream|stream) error\b/i.test(text))) continue;
+    const waitMs = devinResetWaitMs(text, observedAt);
+    if (waitMs !== undefined) return waitMs;
+  }
+}
+
 export function selectWaitMs(
   message: AssistantMessage,
   config: RetryConfig,
   retryEnabled: boolean,
   excluded: string[] = [],
+  observedAt = Date.now(),
 ): number | undefined {
   // Match provider text, not the classification hint added for Pi's retry detector.
   if (message.errorMessage?.endsWith(RETRY_HINT)) {
@@ -164,17 +225,20 @@ export function selectWaitMs(
   const text = message.errorMessage!;
   const start = text.indexOf("{");
   if (start < 0) return;
+  let body: unknown;
   try {
-    const body: unknown = JSON.parse(text.slice(start));
-    if (!body || typeof body !== "object" || Array.isArray(body) ||
-        !("retry_after" in body) || !Object.hasOwn(body, "retry_after")) return;
-    const seconds = body.retry_after;
-    if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds < 0) return;
-    const milliseconds = Math.ceil(seconds * 1000);
-    if (Number.isSafeInteger(milliseconds)) return milliseconds;
+    body = JSON.parse(text.slice(start));
   } catch {
     // A provider may omit or format away its JSON body. Keep native timing in that case.
+    return;
   }
+  if (!isErrorObject(body)) return;
+  const seconds = Object.hasOwn(body, "retry_after") ? body.retry_after : undefined;
+  if (typeof seconds === "number" && seconds >= 0) {
+    const milliseconds = Math.ceil(seconds * 1000);
+    if (Number.isSafeInteger(milliseconds)) return milliseconds;
+  }
+  return devinCooldownWaitMs(message, text.slice(0, start), body, observedAt);
 }
 
 type RetryContext = Pick<ExtensionContext, "cwd" | "isProjectTrusted">;
@@ -218,14 +282,16 @@ export default function retry(pi: ExtensionAPI, agentDir = getAgentDir()): void 
 
   pi.on("message_end", (event, ctx) => {
     if (event.message.role !== "assistant") return;
+    const observedAt = Date.now();
+    const since = performance.now();
     const settings = retrySettings(ctx, agentDir);
     const replacement = normalizeContextOverflow(event.message, config.compact) ??
       classifyError(event.message, config, settings.enabled, settings.nonRetryableErrorPatterns);
     const message = replacement ?? event.message;
-    const waitMs = selectWaitMs(message, config, settings.enabled, settings.nonRetryableErrorPatterns);
+    const waitMs = selectWaitMs(message, config, settings.enabled, settings.nonRetryableErrorPatterns, observedAt);
     if (waitMs === undefined || waitMs === 0) pending = undefined;
     else if (!pending || !sameFailure(message, pending.message)) {
-      pending = { message, waitMs, since: performance.now(), sessionId: ctx.sessionManager.getSessionId() };
+      pending = { message, waitMs, since, sessionId: ctx.sessionManager.getSessionId() };
     }
     if (replacement) return { message: replacement };
   });

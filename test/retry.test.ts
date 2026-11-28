@@ -47,6 +47,19 @@ function temporaryAgentDir(t: TestContext): string {
 
 const includeOnly: RetryConfig = { defaultRetry: false, exclude: [], include: [], compact: [] };
 
+const devinCooldown = {
+  code: "model_cooldown",
+  message: "All credentials for model devin/swe-2-1 are cooling down (last error: " +
+    "devin upstream error (resource_exhausted): Reached free model rate limit. " +
+    "Upgrade to Max for higher limits, or switch to a different model. " +
+    "Your limit will reset in 17 minutes (at 04:16 UTC).)",
+  type: "upstream_error",
+};
+
+function gatewayError(body: unknown, status = 429): AssistantMessage {
+  return errorMessage(`Error: openai-api-extension API error (${status}): ${JSON.stringify(body)}`);
+}
+
 const expectedDefaults = {
   defaultRetry: true,
   exclude: [],
@@ -381,6 +394,100 @@ test("server hints require valid JSON numbers and do not establish retry eligibi
   const included = { ...includeOnly, include: ["custom failure"] };
   const marked = classifyError(custom, included, true)!;
   assert.equal(selectWaitMs(marked, included, true), 100);
+});
+
+test("Devin cooldown uses its reported UTC deadline rather than the rounded duration", (t) => {
+  t.mock.method(Date, "now", () => Date.parse("2026-11-28T03:59:40Z"));
+  assert.equal(selectWaitMs(gatewayError(devinCooldown), includeOnly, true), 980_000);
+});
+
+test("Devin cooldown prefers the upstream text over both the message and the gateway timer", (t) => {
+  t.mock.method(Date, "now", () => Date.parse("2026-10-30T11:04:00Z"));
+  const body = { error: {
+    code: "model_cooldown",
+    provider: "devin",
+    reset_seconds: 196,
+    reset_time: "3m16s",
+    last_upstream_error: "devin upstream error (resource_exhausted): Reached free model rate limit. " +
+      "Your limit will reset in 57 minutes (at 12:01 UTC).",
+    message: "Reached free model rate limit. Your limit will reset in 5 minutes.",
+  } };
+  assert.equal(selectWaitMs(gatewayError(body), includeOnly, true), 3_420_000);
+  body.error.last_upstream_error = "Reached free model rate limit. Your limit will reset in a while.";
+  assert.equal(selectWaitMs(gatewayError(body), includeOnly, true), 300_000);
+});
+
+for (const [hint, observedAt, expected] of [
+  ["24 seconds (at 13:31 UTC)", "2026-11-28T13:31:05Z", 24_000],
+  ["90 seconds (at 13:31 UTC)", "2026-11-28T13:30:50Z", 10_000],
+  ["18 minutes (at 00:01 UTC)", "2026-11-22T23:43:00Z", 1_080_000],
+  ["18 minutes (at Nov 23 00:01 UTC)", "2026-11-22T23:43:00Z", 1_080_000],
+  ["3 minutes (at Jan 1 00:01 UTC)", "2026-12-31T23:58:00Z", 180_000],
+  ["17 minutes (at 04:16 UTC)", "2026-11-28T04:17:00Z", 0],
+  ["1 hour 48 minutes", "2026-11-28T10:00:00Z", 6_480_000],
+  ["1 hour 48 minutes (at 24:01 UTC)", "2026-11-28T10:00:00Z", 6_480_000],
+  ["1 minute 1 second (at Feb 30 12:30 UTC)", "2026-02-28T10:00:00Z", 61_000],
+] as const) {
+  test(`Devin cooldown reads ${hint} at ${observedAt}`, (t) => {
+    t.mock.method(Date, "now", () => Date.parse(observedAt));
+    const body = {
+      code: "model_cooldown",
+      model: "devin/swe-2",
+      message: `Reached free model rate limit. Your limit will reset in ${hint}.`,
+    };
+    assert.equal(selectWaitMs(gatewayError(body), includeOnly, true), expected);
+  });
+}
+
+test("Devin cooldown stays below existing user and structured server hints, including zero", (t) => {
+  t.mock.method(Date, "now", () => Date.parse("2026-11-28T03:59:40Z"));
+  const stamped = gatewayError({ ...devinCooldown, retry_after: 60 });
+  for (const waitMs of [10_000, 0]) {
+    const config = { ...includeOnly, include: [{ match: "model_cooldown", waitMs }] };
+    assert.equal(selectWaitMs(stamped, config, true), waitMs);
+  }
+  assert.equal(selectWaitMs(stamped, includeOnly, true), 60_000);
+  assert.equal(selectWaitMs(gatewayError({ ...devinCooldown, retry_after: 0 }), includeOnly, true), 0);
+  for (const retry_after of ["60", -1, null, 1e300]) {
+    assert.equal(selectWaitMs(gatewayError({ ...devinCooldown, retry_after }), includeOnly, true), 980_000);
+  }
+});
+
+test("Devin cooldown does not guess the wait from unrelated or malformed responses", () => {
+  const phrase = "Reached free model rate limit. Your limit will reset in 17 minutes.";
+  const cases = [
+    gatewayError(devinCooldown, 503),
+    gatewayError({ ...devinCooldown, code: "rate_limit" }),
+    gatewayError({ ...devinCooldown, message: "devin upstream error (resource_exhausted): high demand" }),
+    gatewayError({ ...devinCooldown, model: "other/free", message: phrase }),
+    gatewayError({ ...devinCooldown, provider: "devin", message: "Gateway cooldown", reset_seconds: 196, reset_time: "3m16s" }),
+    gatewayError({ code: "model_cooldown", provider: "devin",
+      last_upstream_error: "Reached free model rate limit", message: "Your limit will reset in 17 minutes." }),
+    errorMessage("API error (429): 429 status code (no body)"),
+    errorMessage('API error (429): {"code":"model_cooldown", "message":"devin upstream error: ' + phrase),
+  ];
+  for (const duration of ["-1 minute", "1.5 hours", "1 hour 2 days", "1 minute 1 minute", "1 minute 1 hour", "9007199254740991 hours"]) {
+    cases.push(gatewayError({ ...devinCooldown, provider: "devin",
+      message: `Reached free model rate limit. Your limit will reset in ${duration} (at 04:16 UTC).` }));
+  }
+  const config = { ...includeOnly, defaultRetry: true };
+  for (const message of cases) {
+    assert.equal(selectWaitMs(message, config, true), undefined, message.errorMessage);
+  }
+});
+
+test("Devin cooldown does not override exclusions, disabled retry, or protected quota errors", () => {
+  const message = gatewayError(devinCooldown);
+  const config = { ...includeOnly, defaultRetry: true };
+  assert.equal(selectWaitMs(message, { ...config, exclude: ["model_cooldown"] }, true), undefined);
+  assert.equal(selectWaitMs(message, config, true, ["free model rate limit"]), undefined);
+  assert.equal(selectWaitMs(message, config, false), undefined);
+  assert.equal(selectWaitMs(message, { ...config, disabled: true }, true), undefined);
+
+  const protectedError = gatewayError({ ...devinCooldown,
+    last_upstream_error: "devin upstream error (failed_precondition): Your weekly usage quota has been exhausted." });
+  assert.equal(classifyError(protectedError, config, true), undefined);
+  assert.equal(selectWaitMs(protectedError, config, true), undefined);
 });
 
 test("internal classification markers do not participate in waiting rules", () => {

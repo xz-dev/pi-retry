@@ -100,13 +100,16 @@ The waiting source is selected in this order:
 
 1. **Explicit user rule:** the largest `waitMs` among matching object entries.
 2. **Server hint:** a valid top-level `retry_after` in the JSON error body exposed in the finalized error text, interpreted as **seconds**.
-3. **Native timing only:** no additional cooldown.
+3. **Devin free-model reset:** a supported reset in an HTTP 429 `model_cooldown` error, from `last_upstream_error` or `message`.
+4. **Native timing only:** no additional cooldown.
 
-A matching `waitMs: 0` overrides a server hint and adds no cooldown. Plain strings and built-in rules do not override server hints. A hint can apply without an include match when Pi already considers the error retryable or the extension's default-on policy allows it. In include-only mode, a hint alone never makes an otherwise unrecognized error retryable. Exclude matches suppress both waiting sources, including for native-retryable errors.
+A matching `waitMs: 0` or a valid `retry_after: 0` stops the fallback and adds no cooldown. Plain strings and built-in rules do not override server hints. A hint can apply without an include match when Pi already considers the error retryable or the extension's default-on policy allows it. In include-only mode, a hint alone never makes an otherwise unrecognized error retryable. Exclude matches suppress all waiting sources, including for native-retryable errors.
 
 The interval starts when the error is finalized. Pi's own backoff counts toward it: if the selected interval is 60 seconds and Pi already waited 2 seconds, pi-retry waits only the remaining approximately 58 seconds. If Pi already waited 90 seconds, it adds no wait. It does not shorten native backoff or add the complete configured interval after it.
 
-Server hints must be finite, non-negative JSON numbers safely convertible to milliseconds. Fractional seconds are rounded up to whole milliseconds. Numeric strings, nested hints, malformed JSON, and prose such as `retry_after: 60` are not parsed as hints; HTTP `Retry-After` headers are not read.
+A top-level `retry_after` must be a finite, non-negative JSON number safely convertible to milliseconds. Fractional seconds are rounded up to whole milliseconds. Numeric strings, nested `retry_after`, malformed JSON, and prose such as `retry_after: 60` do not supply this hint; HTTP `Retry-After` headers are not read.
+
+For a Devin free-model cooldown, a message like `Your limit will reset in 17 minutes (at 04:16 UTC)` sets the deadline to `04:16 UTC`. The duration can contain hours, minutes, and seconds, and the clock can include a month and day (for example, `Nov 23 00:01 UTC`). Without a usable clock, the duration starts when the error is finalized. Seconds refine a UTC deadline only within its reported minute. The gateway's `reset_seconds` and `reset_time` describe its own cooldown, which can be shorter than the Devin limit, so they do not substitute for the upstream reset.
 
 **Body visibility matters:** some provider/SDK paths discard the response body and report `status code (no body)`. The extension cannot recover a hint it never receives. In that case, an explicit matching user rule still works; without one, native timing remains unchanged. Tests cover both a top-level HTTP error body omitted by the pinned SDK and a wrapped error body that remains visible. This is not a claim that every gateway exposes its JSON unchanged.
 
@@ -123,7 +126,7 @@ A finalized assistant error is marked for Pi's native retry only when all of the
 - Pi does not already classify the error as retryable and pi-retry has not already marked it;
 - the error is not protected (including quota, usage-limit, budget, billing, or payment failures), a context overflow, a compact match, or excluded by Pi's exposed native policy.
 
-Active `compact` matches are independent of retry configuration and never become ordinary retries or acquire ordinary retry cooldowns. Pi owns compaction and its bounded retry. Quota/billing protections, disabled retry, and Pi's native retry exclusions are not overridden by either waiting source.
+Active `compact` matches are independent of retry configuration and never become ordinary retries or acquire ordinary retry cooldowns. Pi owns compaction and its bounded retry. Quota/billing protections, disabled retry, and Pi's native retry exclusions are not overridden by any waiting source.
 
 Waiting selection is separate from classification: non-excluded, otherwise eligible native-retryable errors do not need another marker but can still use a configured interval or server hint in either mode. Pi retains its attempt limits and decides whether a retry occurs; the extension never sends a replacement request.
 

@@ -18,6 +18,11 @@ import {
 import retry from "../src/retry.js";
 
 const model = { ...getModel("openai", "gpt-4o")!, api: "openai-responses" as const, provider: "pi-retry-test", id: "fixture", baseUrl: "http://127.0.0.1:1" };
+const devinCooldownText = `Error: openai-api-extension API error (429): ${JSON.stringify({
+  code: "model_cooldown",
+  message: "devin upstream error (resource_exhausted): Reached free model rate limit. Your limit will reset in 1 second.",
+  type: "upstream_error",
+})}`;
 
 function response(failed: boolean, errorText = 'API error (502): {"retry_after":0.1}'): AssistantMessage {
   return {
@@ -193,29 +198,50 @@ test("an extension continuation after exhaustion retains the failure in context"
   assert.ok(requests[1] - requests[0] < 500, "exhaustion must not delay a separate continuation");
 });
 
-test("cancelling an awaited context boundary prevents the retry request", { timeout: 5000 }, async (t) => {
-  let reached!: () => void;
-  const waiting = new Promise<void>((resolve) => { reached = resolve; });
-  let calls = 0;
-  let observedAbort = false;
-  const errors: string[] = [];
+for (const [label, options] of [
+  ["server hint", { http: true, retryAfter: 1 }],
+  ["Devin cooldown", { errorText: devinCooldownText }],
+] as const) {
+  test(`cancelling an awaited ${label} prevents the retry request`, { timeout: 5000 }, async (t) => {
+    let reached!: () => void;
+    const waiting = new Promise<void>((resolve) => { reached = resolve; });
+    let calls = 0;
+    let observedAbort = false;
+    const errors: string[] = [];
+    const { session, requests, statuses } = await setup(t, (pi) => {
+      pi.on("message_end", (event) => {
+        if (event.message.role === "assistant" && event.message.errorMessage) errors.push(event.message.errorMessage);
+      });
+      pi.on("context", async (_event, ctx) => {
+        if (++calls !== 2) return;
+        reached();
+        ctx.signal?.addEventListener("abort", () => { observedAbort = true; }, { once: true });
+      });
+    }, { ...options, ui: true });
+    const prompt = session.prompt("Cancel before the second provider request.");
+    await waiting;
+    await sleep(20);
+    await session.abort();
+    await prompt;
+    assert.equal(observedAbort, true, `errors seen: ${JSON.stringify(errors)}`);
+    assert.equal(requests.length, 1);
+    assert.ok(statuses.some((value) => value?.includes("Retry cooldown")));
+    assert.equal(statuses.at(-1), undefined);
+  });
+}
+
+test("Devin cooldown delays the provider request and counts native backoff", { timeout: 5000 }, async (t) => {
+  let failedAt = 0;
   const { session, requests, statuses } = await setup(t, (pi) => {
     pi.on("message_end", (event) => {
-      if (event.message.role === "assistant" && event.message.errorMessage) errors.push(event.message.errorMessage);
+      if (event.message.role === "assistant" && event.message.stopReason === "error") failedAt = performance.now();
     });
-    pi.on("context", async (_event, ctx) => {
-      if (++calls !== 2) return;
-      reached();
-      ctx.signal?.addEventListener("abort", () => { observedAbort = true; }, { once: true });
-    });
-  }, { http: true, retryAfter: 1, ui: true });
-  const prompt = session.prompt("Cancel before the second provider request.");
-  await waiting;
-  await sleep(20);
-  await session.abort();
-  await prompt;
-  assert.equal(observedAbort, true, `errors seen: ${JSON.stringify(errors)}`);
-  assert.equal(requests.length, 1);
+  }, { errorText: devinCooldownText, delayMs: 500, ui: true, config: { defaultRetry: false, clearDefaults: true } });
+  await session.prompt("Retry the local provider after its Devin cooldown.");
+  assert.equal(requests.length, 2);
+  const interval = requests[1] - failedAt;
+  assert.ok(interval >= 999, `retry arrived before the Devin deadline: ${interval}ms`);
+  assert.ok(interval < 1350, `native and Devin waits were added: ${interval}ms`);
   assert.ok(statuses.some((value) => value?.includes("Retry cooldown")));
   assert.equal(statuses.at(-1), undefined);
 });
