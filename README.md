@@ -101,7 +101,10 @@ The waiting source is selected in this order:
 1. **Explicit user rule:** the largest `waitMs` among matching object entries.
 2. **Server hint:** a valid top-level `retry_after` in the JSON error body exposed in the finalized error text, interpreted as **seconds**.
 3. **Devin free-model reset:** a supported reset in an HTTP 429 `model_cooldown` error, from `last_upstream_error` or `message`.
-4. **Native timing only:** no additional cooldown.
+4. **Repeated-error fallback:** the second consecutive identical eligible failure in one automatic retry sequence selects 30 seconds, the third selects 60 seconds, and the fourth and later failures select 120 seconds. The first failure selects no fallback.
+5. **Native timing only:** if none of the above applies, no additional cooldown.
+
+The fallback compares provider, model, and exact error text, ignoring pi-retry's own appended hint. Duplicate observations of one failed attempt do not count again. A different error starts a new streak; unrelated or fresh requests do not inherit it. The 120-second cap only applies to the fallback, not Pi's native backoff or a higher-priority wait. Pi's retry budget does not increase: with three retries, at most the native-only, 30-second, and 60-second steps can be used.
 
 A matching `waitMs: 0` or a valid `retry_after: 0` stops the fallback and adds no cooldown. Plain strings and built-in rules do not override server hints. A hint can apply without an include match when Pi already considers the error retryable or the extension's default-on policy allows it. In include-only mode, a hint alone never makes an otherwise unrecognized error retryable. Exclude matches suppress all waiting sources, including for native-retryable errors.
 
@@ -113,7 +116,7 @@ For a Devin free-model cooldown, a minute-only hint such as `Your limit will res
 
 The duration can contain hours, minutes, and seconds, and the clock can include a month and day (for example, `Nov 23 00:01 UTC`). If the clock is unusable or the displayed minute has already ended, the countdown starts when the new failure is finalized. Seeing the same finalized failure again does not restart the wait. The gateway's `reset_seconds` and `reset_time` describe its own cooldown, which can be shorter than the Devin limit, so they do not substitute for the upstream reset.
 
-**Body visibility matters:** some provider/SDK paths discard the response body and report `status code (no body)`. The extension cannot recover a hint it never receives. In that case, an explicit matching user rule still works; without one, native timing remains unchanged. Tests cover both a top-level HTTP error body omitted by the pinned SDK and a wrapped error body that remains visible. This is not a claim that every gateway exposes its JSON unchanged.
+**Body visibility matters:** some provider/SDK paths discard the response body and report `status code (no body)`. The extension cannot recover a hint it never receives. A matching user rule still works, and the repeated-error fallback can use identical eligible text even without a visible body. Tests cover both a top-level HTTP error body omitted by the pinned SDK and a wrapped error body that remains visible. This is not a claim that every gateway exposes its JSON unchanged.
 
 While pi-retry is actually waiting out a supplementary cooldown, interactive sessions show a live `MM:SS` countdown above the input box. It shows only the time left after Pi's native backoff and disappears when the supplementary wait ends. Press Esc to cancel the active retry. Waiting also works without a terminal UI. Cooldowns are session-local, are not persisted, and do not carry over to fresh requests or session/runtime replacement.
 
@@ -130,7 +133,7 @@ A finalized assistant error is marked for Pi's native retry only when all of the
 
 Active `compact` matches are independent of retry configuration and never become ordinary retries or acquire ordinary retry cooldowns. Pi owns compaction and its bounded retry. Quota/billing protections, disabled retry, and Pi's native retry exclusions are not overridden by any waiting source.
 
-Waiting selection is separate from classification: non-excluded, otherwise eligible native-retryable errors do not need another marker but can still use a configured interval or server hint in either mode. Pi retains its attempt limits and decides whether a retry occurs; the extension never sends a replacement request.
+Waiting selection is separate from classification: non-excluded, otherwise eligible native-retryable errors do not need another marker but can still use a configured interval, server hint, or repeated-error fallback in either mode. Pi retains its attempt limits and decides whether a retry occurs; the extension never sends a replacement request.
 
 The extension has no independent retry loop, stall watchdog, command, or additional runtime dependency. It only waits out a cancellable cooldown remainder and refreshes its countdown in interactive sessions. Configure provider/stream inactivity with Pi's `httpIdleTimeoutMs`; configure retry attempts and native backoff through Pi's `retry` settings.
 

@@ -19,6 +19,7 @@ import {
 import retry from "../src/retry.js";
 
 const model = { ...getModel("openai", "gpt-4o")!, api: "openai-responses" as const, provider: "pi-retry-test", id: "fixture", baseUrl: "http://127.0.0.1:1" };
+const gatewayAuthFailure = 'Error: openai-api-extension API error (502): {"message":"Upstream authentication failed, please contact administrator","type":"upstream_error"}';
 const devinCooldownText = `Error: openai-api-extension API error (429): ${JSON.stringify({
   code: "model_cooldown",
   message: "devin upstream error (resource_exhausted): Reached free model rate limit. Your limit will reset in 1 second.",
@@ -60,14 +61,15 @@ function assertCountdownWidgets(widgets: WidgetUpdate[], expectedWaits = 1) {
 }
 
 async function setup(t: TestContext, extension: ExtensionFactory, options: {
-  maxRetries?: number; http?: boolean; config?: unknown; delayMs?: number; retryAfter?: number;
+  maxRetries?: number; retryEnabled?: boolean; http?: boolean; config?: unknown; delayMs?: number; retryAfter?: number;
   ui?: boolean; rawBody?: boolean; repeatMessageEnd?: boolean | (() => void); errorText?: string; failures?: number;
+  failedResponse?: (attempt: number) => AssistantMessage;
   onWidget?: (lines: string[] | undefined) => void;
 } = {}) {
   const directory = mkdtempSync(join("/var/tmp", "pi-retry-lifecycle-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   writeFileSync(join(directory, "settings.json"), JSON.stringify({
-    retry: { enabled: true, maxRetries: options.maxRetries ?? 1, baseDelayMs: options.delayMs ?? 30 },
+    retry: { enabled: options.retryEnabled ?? true, maxRetries: options.maxRetries ?? 1, baseDelayMs: options.delayMs ?? 30 },
     compaction: { enabled: false },
   }));
   writeFileSync(join(directory, "pi-retry.json"), JSON.stringify(options.config ?? {}));
@@ -100,7 +102,8 @@ async function setup(t: TestContext, extension: ExtensionFactory, options: {
       requests.push(performance.now());
       const stream = createAssistantMessageEventStream();
       queueMicrotask(() => {
-        const message = response(requests.length <= (options.failures ?? 1), options.errorText);
+        const failed = requests.length <= (options.failures ?? 1);
+        const message = (failed ? options.failedResponse?.(requests.length) : undefined) ?? response(failed, options.errorText);
         stream.push({ type: "start", partial: message });
         if (message.stopReason === "error") stream.push({ type: "error", reason: "error", error: message });
         else stream.push({ type: "done", reason: "stop", message });
@@ -496,6 +499,158 @@ for (const maxRetries of [0, 2]) {
   });
 }
 
+async function retryIntervals(t: TestContext, options: Parameters<typeof setup>[2], extension?: ExtensionFactory) {
+  let elapsed = 0;
+  let contexts = 0;
+  const failures: number[] = [];
+  const countdowns: string[] = [];
+  t.mock.method(performance, "now", () => elapsed);
+  const { session, requests } = await setup(t, (pi) => {
+    pi.on("message_end", ({ message }) => {
+      if (message.role === "assistant" && message.stopReason === "error") failures.push(elapsed);
+    });
+    pi.on("context", () => {
+      if (contexts++ > 0) elapsed += 1_000; // Simulate native time already elapsed at the retry boundary.
+    });
+    return extension?.(pi);
+  }, { ui: true, delayMs: 1, errorText: gatewayAuthFailure, ...options,
+    repeatMessageEnd: options?.repeatMessageEnd ? () => { elapsed += 1_000; } : undefined,
+    onWidget(lines) {
+      if (!lines) return;
+      const match = /waiting (\d+):([0-5]\d)/.exec(lines[0]);
+      assert.ok(match);
+      countdowns.push(match[0]);
+      // Finish the remaining time without real 30/60/120-second sleeps.
+      elapsed += (Number(match[1]) * 60 + Number(match[2])) * 1_000;
+    },
+  });
+  await session.prompt("Exercise the repeated failure policy.");
+  assert.equal(requests.length, (options?.failures ?? 1) + 1);
+  return { intervals: failures.map((time, i) => requests[i + 1] - time), countdowns };
+}
+
+test("distinct identical gateway failures use native timing and then 30/60/120/120 seconds", { timeout: 5000 }, async (t) => {
+  const { intervals, countdowns } = await retryIntervals(t, { failures: 5, maxRetries: 5,
+    // A short native retry can finish in the same wall-clock millisecond.
+    failedResponse: () => ({ ...response(true, gatewayAuthFailure), timestamp: 1 }),
+  });
+  assert.deepEqual(intervals, [1_000, 30_000, 60_000, 120_000, 120_000]);
+  assert.deepEqual(countdowns, ["waiting 00:29", "waiting 00:59", "waiting 01:59", "waiting 01:59"]);
+});
+
+test("duplicate finalized failures do not advance or extend the fallback", { timeout: 5000 }, async (t) => {
+  const { intervals } = await retryIntervals(t, {
+    failures: 2, maxRetries: 2, repeatMessageEnd: true,
+  });
+  assert.deepEqual(intervals, [2_000, 30_000]);
+});
+
+for (const changed of ["text", "provider", "model"] as const) {
+  test(`a change in error ${changed} starts a new fallback streak`, { timeout: 5000 }, async (t) => {
+    const { intervals } = await retryIntervals(t, { failures: 4, maxRetries: 4, failedResponse(attempt) {
+      const message = response(true, gatewayAuthFailure);
+      if (attempt >= 3) {
+        if (changed === "text") message.errorMessage += " ";
+        if (changed === "provider") message.provider += "-changed";
+        if (changed === "model") message.model += "-changed";
+      }
+      return message;
+    } });
+    assert.deepEqual(intervals, [1_000, 30_000, 1_000, 30_000]);
+  });
+}
+
+for (const example of [
+  { name: "timed user rule above the fallback cap", config: { include: [{ match: "502", waitMs: 180_000 }] }, waitMs: 180_000 },
+  { name: "explicit user zero", config: { include: [{ match: "502", waitMs: 0 }] }, waitMs: 1_000 },
+  { name: "positive server hint", errorText: 'API error (502): {"retry_after":2}', waitMs: 2_000 },
+  { name: "explicit server zero", errorText: 'API error (502): {"retry_after":0}', waitMs: 1_000 },
+  { name: "Devin hint", errorText: devinCooldownText.replace("1 second", "5 seconds"), waitMs: 5_000 },
+  { name: "invalid server hint", errorText: 'API error (502): {"retry_after":"2"}', waitMs: 30_000 },
+]) {
+  test(`repeated failures preserve wait selection: ${example.name}`, { timeout: 5000 }, async (t) => {
+    const { intervals } = await retryIntervals(t, { failures: 2, maxRetries: 2,
+      config: example.config, ...(example.errorText && { errorText: example.errorText }),
+    });
+    assert.equal(intervals[1], example.waitMs);
+  });
+}
+
+test("changing models at the retry boundary discards the streak and pending fallback", { timeout: 5000 }, async (t) => {
+  let contexts = 0;
+  let switched = false;
+  const { intervals } = await retryIntervals(t, { failures: 3, maxRetries: 3 }, (pi) => {
+    pi.on("context", async () => {
+      if (++contexts === 3) switched = await pi.setModel({ ...model, id: "replacement" });
+    });
+  });
+  assert.ok(switched);
+  // The fixture reports the same provider/model in each response, so the model event itself must reset the streak.
+  assert.deepEqual(intervals, [1_000, 1_000, 1_000]);
+});
+
+test("a changed session identity cannot inherit a streak or pending fallback", { timeout: 5000 }, async (t) => {
+  let contexts = 0;
+  const { intervals } = await retryIntervals(t, { failures: 3, maxRetries: 3 }, (pi) => {
+    pi.on("context", (_event, ctx) => {
+      if (++contexts === 3) t.mock.method(ctx.sessionManager, "getSessionId", () => "replacement-session");
+    });
+  });
+  assert.deepEqual(intervals, [1_000, 1_000, 1_000]);
+});
+
+for (const example of [
+  { name: "extension-excluded", config: { exclude: ["502"] }, errorText: gatewayAuthFailure },
+  { name: "protected", errorText: "API error (502): quota temporarily unavailable" },
+]) {
+  test(`repeated ${example.name} native errors do not gain a fallback`, async (t) => {
+    const { intervals } = await retryIntervals(t, { ...example, failures: 2, maxRetries: 2 });
+    assert.deepEqual(intervals, [1_000, 1_000]);
+  });
+}
+
+test("disabled native retry does not gain an attempt or cooldown", async (t) => {
+  const { session, requests, widgets } = await setup(t, () => {}, {
+    retryEnabled: false, ui: true, errorText: gatewayAuthFailure, failures: 2, maxRetries: 2,
+  });
+  await session.prompt("No retry is authorized by the host.");
+  assert.equal(requests.length, 1);
+  assert.deepEqual(widgets, []);
+});
+
+for (const outcome of ["success", "exhaustion", "cancellation"] as const) {
+  test(`repeated fallback is forgotten after ${outcome}`, { timeout: 5000 }, async (t) => {
+    let now = 0;
+    t.mock.method(performance, "now", () => now);
+    let reached!: () => void;
+    const shown = new Promise<void>((resolve) => { reached = resolve; });
+    const endAt = outcome === "cancellation" ? 2 : 3;
+    const { session, requests, widgets } = await setup(t, () => {}, {
+      delayMs: 1, ui: true, maxRetries: 2, failures: endAt + 1,
+      failedResponse(attempt) { return response(outcome !== "success" || attempt !== 3, gatewayAuthFailure); },
+      onWidget(lines) {
+        if (!lines) return;
+        reached();
+        if (outcome !== "cancellation" || requests.length !== 2) now += 120_000;
+      },
+    });
+    const prompt = session.prompt("Run the first retry sequence.");
+    if (outcome === "cancellation") {
+      await shown;
+      await session.abort();
+    }
+    await prompt;
+    assert.equal(requests.length, endAt);
+    assertCountdownWidgets(widgets);
+    if (outcome === "success") await session.prompt("Start a fresh request.");
+    else {
+      await session.sendCustomMessage({ customType: "test:continuation", content: "Continue.", display: false }, { triggerTurn: true });
+    }
+    assert.equal(requests.length, endAt + 2);
+    assertCountdownWidgets(widgets, 1);
+  });
+}
+
 test("each failed retry establishes a fresh minimum interval", async (t) => {
   const failures: number[] = [];
   const { session, requests } = await setup(t, (pi) => {
@@ -511,12 +666,18 @@ test("each failed retry establishes a fresh minimum interval", async (t) => {
   }
 });
 
-for (const action of ["reload", "dispose"] as const) {
-  test(`${action} releases an active cooldown without sending the canceled request`, { timeout: 5000 }, async (t) => {
+for (const { action, fallback } of [
+  { action: "reload", fallback: false },
+  { action: "dispose", fallback: false },
+  { action: "reload", fallback: true },
+] as const) {
+  test(`${action} releases an active ${fallback ? "fallback" : "configured"} cooldown without sending the canceled request`, { timeout: 5000 }, async (t) => {
     let shown!: () => void;
     const visible = new Promise<void>((resolve) => { shown = resolve; });
     const { session, requests, widgets } = await setup(t, () => {}, {
-      ui: true, config: { include: [{ match: "502", waitMs: 1500 }] },
+      ui: true,
+      ...(fallback ? { errorText: gatewayAuthFailure, maxRetries: 2, failures: 2, delayMs: 1 } :
+        { config: { include: [{ match: "502", waitMs: 1500 }] } }),
       onWidget: (lines) => { if (lines) shown(); },
     });
     const prompt = session.prompt("Replace this waiting runtime.");
@@ -524,7 +685,7 @@ for (const action of ["reload", "dispose"] as const) {
     if (action === "reload") await session.reload();
     else session.dispose();
     await Promise.allSettled([prompt]);
-    assert.equal(requests.length, 1);
+    assert.equal(requests.length, fallback ? 2 : 1);
     assertCountdownWidgets(widgets);
     const updates = widgets.length;
     await sleep(550); // Let any refresh queued at the next second boundary run.

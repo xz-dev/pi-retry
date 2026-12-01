@@ -202,6 +202,20 @@ function devinCooldownWaitMs(message: AssistantMessage, prefix: string, body: Re
   }
 }
 
+function eligibleWaitMessage(
+  message: AssistantMessage,
+  config: RetryConfig,
+  retryEnabled: boolean,
+  excluded: string[],
+): AssistantMessage | undefined {
+  // Match provider text, not the classification hint added for Pi's retry detector.
+  if (message.errorMessage?.endsWith(RETRY_HINT)) {
+    message = { ...message, errorMessage: message.errorMessage.slice(0, -RETRY_HINT.length) };
+  }
+  if (!canRecover(message, config, retryEnabled, excluded)) return;
+  if (isRetryableAssistantError(message) || config.defaultRetry || matches(message, config.include)) return message;
+}
+
 export function selectWaitMs(
   message: AssistantMessage,
   config: RetryConfig,
@@ -209,13 +223,11 @@ export function selectWaitMs(
   excluded: string[] = [],
   observedAt = Date.now(),
 ): number | undefined {
-  // Match provider text, not the classification hint added for Pi's retry detector.
-  if (message.errorMessage?.endsWith(RETRY_HINT)) {
-    message = { ...message, errorMessage: message.errorMessage.slice(0, -RETRY_HINT.length) };
-  }
-  if (!canRecover(message, config, retryEnabled, excluded)) return;
-  if (!isRetryableAssistantError(message) && !config.defaultRetry && !matches(message, config.include)) return;
+  const eligible = eligibleWaitMessage(message, config, retryEnabled, excluded);
+  if (eligible) return preferredWaitMs(eligible, config, observedAt);
+}
 
+function preferredWaitMs(message: AssistantMessage, config: RetryConfig, observedAt: number): number | undefined {
   let configured: number | undefined;
   for (const rule of config.include) {
     if (typeof rule !== "string" && matches(message, [rule])) {
@@ -266,13 +278,25 @@ function sameFailure(a: AssistantMessage, b: AssistantMessage): boolean {
     a.provider === b.provider && a.model === b.model && a.api === b.api;
 }
 
+const FALLBACK_WAITS_MS = [0, 30_000, 60_000, 120_000];
+
+type RetryFailure = {
+  message: AssistantMessage;
+  originalText: string;
+  sessionId: string;
+  count: number;
+  retrying?: true;
+  cooldown?: { since: number; waitMs: number };
+};
+
 export default function retry(pi: ExtensionAPI, agentDir = getAgentDir()): void {
   const config = loadConfig(agentDir);
-  let pending: { message: AssistantMessage; sessionId: string; since: number; waitMs: number } | undefined;
+  let previous: RetryFailure | undefined;
+  let assistantStarted = false;
   let waiting: { controller: AbortController; abortRequest: () => void; clearCountdown: () => void } | undefined;
 
   const clear = () => {
-    pending = undefined;
+    previous = undefined;
     const active = waiting;
     waiting = undefined;
     if (active) {
@@ -290,25 +314,42 @@ export default function retry(pi: ExtensionAPI, agentDir = getAgentDir()): void 
     const replacement = normalizeContextOverflow(event.message, config.compact) ??
       classifyError(event.message, config, settings.enabled, settings.nonRetryableErrorPatterns);
     const message = replacement ?? event.message;
-    if (!pending || !sameFailure(message, pending.message)) {
-      const waitMs = selectWaitMs(message, config, settings.enabled, settings.nonRetryableErrorPatterns, observedAt);
-      pending = waitMs === undefined || waitMs === 0 ? undefined :
-        { message, waitMs, since, sessionId: ctx.sessionManager.getSessionId() };
+    const sessionId = ctx.sessionManager.getSessionId();
+    const last = previous?.sessionId === sessionId ? previous : undefined;
+    if (assistantStarted || !last || !sameFailure(message, last.message)) {
+      const eligible = eligibleWaitMessage(message, config, settings.enabled, settings.nonRetryableErrorPatterns ?? []);
+      if (!eligible) {
+        previous = undefined;
+      } else {
+        const originalText = eligible.errorMessage!;
+        const count = last?.retrying && last.message.provider === message.provider && last.message.model === message.model &&
+          last.originalText === originalText ? Math.min(last.count + 1, FALLBACK_WAITS_MS.length) : 1;
+        const waitMs = preferredWaitMs(eligible, config, observedAt) ?? FALLBACK_WAITS_MS[count - 1];
+        previous = { message, originalText, sessionId, count, cooldown: waitMs ? { since, waitMs } : undefined };
+      }
     }
+    assistantStarted = false;
     if (replacement) return { message: replacement };
   });
 
   pi.on("context", async (event, ctx) => {
-    const cooldown = pending;
-    pending = undefined;
-    if (!cooldown || cooldown.sessionId !== ctx.sessionManager.getSessionId()) return;
+    const failure = previous;
+    if (!failure) return;
+    const { message, cooldown, sessionId } = failure;
+    failure.cooldown = undefined;
     // Pi removes the failed attempt from its request context before retrying, but keeps raw history.
-    // A new input or an exhausted-budget continuation is not that retry.
-    if (event.messages.some((message) => message.role === "assistant" && sameFailure(message, cooldown.message))) return;
+    // A new input or an exhausted-budget continuation is not that retry, even without a pending wait.
     const last = ctx.sessionManager.getBranch().filter((entry) => entry.type === "message").at(-1);
-    if (!last || last.message.role !== "assistant" || !sameFailure(last.message, cooldown.message)) return;
+    if (sessionId !== ctx.sessionManager.getSessionId() || ctx.signal?.aborted ||
+        event.messages.some((entry) => entry.role === "assistant" && sameFailure(entry, message)) ||
+        !last || last.message.role !== "assistant" || !sameFailure(last.message, message)) {
+      previous = undefined;
+      return;
+    }
+    failure.retrying = true;
+    if (!cooldown) return;
     const remaining = () => Math.max(0, cooldown.waitMs - (performance.now() - cooldown.since));
-    if (remaining() === 0 || ctx.signal?.aborted) return;
+    if (remaining() === 0) return;
 
     const requestSignal = ctx.signal;
     const ui = ctx.hasUI ? ctx.ui : undefined;
@@ -354,18 +395,18 @@ export default function retry(pi: ExtensionAPI, agentDir = getAgentDir()): void 
       signal.removeEventListener("abort", active.clearCountdown);
       if (waiting === active) {
         waiting = undefined;
-        // A user abort ends this failure's recovery: drop the retained
-        // cooldown so a later unrelated run cannot inherit the stale wait.
-        if (signal.aborted) pending = undefined;
+        // A user abort ends this failure's recovery; later work must not inherit the streak.
+        if (signal.aborted) previous = undefined;
       }
       active.clearCountdown();
     }
   });
 
   pi.on("message_start", (event) => {
-    if (event.message.role === "user" || event.message.role === "custom") clear();
+    if (event.message.role === "assistant") assistantStarted = true;
+    else if (event.message.role === "user" || event.message.role === "custom") clear();
   });
-  pi.on("model_select", () => { pending = undefined; });
+  pi.on("model_select", () => { previous = undefined; });
   pi.on("session_start", clear);
   pi.on("session_tree", clear);
   pi.on("session_shutdown", clear);
