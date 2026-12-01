@@ -115,7 +115,7 @@ The duration can contain hours, minutes, and seconds, and the clock can include 
 
 **Body visibility matters:** some provider/SDK paths discard the response body and report `status code (no body)`. The extension cannot recover a hint it never receives. In that case, an explicit matching user rule still works; without one, native timing remains unchanged. Tests cover both a top-level HTTP error body omitted by the pinned SDK and a wrapped error body that remains visible. This is not a claim that every gateway exposes its JSON unchanged.
 
-During actual supplementary waiting, interactive sessions show a transient cooldown status. Escape cancels the active retry. Waiting also works without a terminal UI. Cooldowns are session-local, are not persisted, and do not carry over to fresh requests or session/runtime replacement.
+While pi-retry is actually waiting out a supplementary cooldown, interactive sessions show a live `MM:SS` countdown above the input box. It shows only the time left after Pi's native backoff and disappears when the supplementary wait ends. Press Esc to cancel the active retry. Waiting also works without a terminal UI. Cooldowns are session-local, are not persisted, and do not carry over to fresh requests or session/runtime replacement.
 
 ## Behavior
 
@@ -132,7 +132,7 @@ Active `compact` matches are independent of retry configuration and never become
 
 Waiting selection is separate from classification: non-excluded, otherwise eligible native-retryable errors do not need another marker but can still use a configured interval or server hint in either mode. Pi retains its attempt limits and decides whether a retry occurs; the extension never sends a replacement request.
 
-The extension has no independent retry loop, stall watchdog, command, or additional runtime dependency. Its only timer maintains a cancellable cooldown remainder. Configure provider/stream inactivity with Pi's `httpIdleTimeoutMs`; configure retry attempts and native backoff through Pi's `retry` settings.
+The extension has no independent retry loop, stall watchdog, command, or additional runtime dependency. It only waits out a cancellable cooldown remainder and refreshes its countdown in interactive sessions. Configure provider/stream inactivity with Pi's `httpIdleTimeoutMs`; configure retry attempts and native backoff through Pi's `retry` settings.
 
 `retry.enabled` detection is authoritative for normal Pi CLI sessions backed by `settings.json`. Pi's public extension API does not expose an embedded SDK host's injected in-memory retry policy; SDK hosts should load this extension only when their file-backed and injected policies agree.
 

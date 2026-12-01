@@ -4,7 +4,7 @@ import { createServer } from "node:http";
 import { once } from "node:events";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
-import { setTimeout as sleep } from "node:timers/promises";
+import { setImmediate as nextTurn, setTimeout as sleep } from "node:timers/promises";
 import { createAssistantMessageEventStream, getModel, isRetryableAssistantError, type AssistantMessage } from "@earendil-works/pi-ai/compat";
 import {
   createAgentSession,
@@ -14,6 +14,7 @@ import {
   SettingsManager,
   type ExtensionFactory,
   type ExtensionContext,
+  type WidgetPlacement,
 } from "@earendil-works/pi-coding-agent";
 import retry from "../src/retry.js";
 
@@ -36,9 +37,32 @@ function response(failed: boolean, errorText = 'API error (502): {"retry_after":
   };
 }
 
+type WidgetUpdate = { lines: string[] | undefined; placement: WidgetPlacement | undefined };
+
+function assertCountdownWidgets(widgets: WidgetUpdate[], expectedWaits = 1) {
+  let visible = false;
+  let waits = 0;
+  for (const { lines, placement } of widgets) {
+    if (lines === undefined) {
+      assert.ok(visible, "a countdown must be shown before it is cleared");
+      visible = false;
+      waits++;
+    } else {
+      assert.equal(placement, "aboveEditor");
+      assert.equal(lines.length, 1);
+      assert.match(lines[0], /^Retry cooldown: waiting \d{2,}:[0-5]\d \(Esc to cancel\)$/);
+      assert.doesNotMatch(lines[0], /waiting 00:00\b/);
+      visible = true;
+    }
+  }
+  assert.equal(visible, false, "no countdown should remain after the wait");
+  assert.equal(waits, expectedWaits);
+}
+
 async function setup(t: TestContext, extension: ExtensionFactory, options: {
   maxRetries?: number; http?: boolean; config?: unknown; delayMs?: number; retryAfter?: number;
   ui?: boolean; rawBody?: boolean; repeatMessageEnd?: boolean | (() => void); errorText?: string; failures?: number;
+  onWidget?: (lines: string[] | undefined) => void;
 } = {}) {
   const directory = mkdtempSync(join("/var/tmp", "pi-retry-lifecycle-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
@@ -86,6 +110,13 @@ async function setup(t: TestContext, extension: ExtensionFactory, options: {
   });
   let ui: ExtensionContext["ui"] | undefined;
   const statuses: (string | undefined)[] = [];
+  const widgets: WidgetUpdate[] = [];
+  const setWidget: ExtensionContext["ui"]["setWidget"] = (key, content, widgetOptions) => {
+    if (key !== "pi-retry") return;
+    const lines = Array.isArray(content) ? content : undefined;
+    widgets.push({ lines, placement: widgetOptions?.placement });
+    options.onWidget?.(lines);
+  };
   const loader = new DefaultResourceLoader({
     cwd: directory, agentDir: directory, settingsManager,
     noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
@@ -123,11 +154,15 @@ async function setup(t: TestContext, extension: ExtensionFactory, options: {
   });
   t.after(() => session.dispose());
   await session.bindExtensions({});
+  assert.ok(ui);
   if (options.ui) {
-    assert.ok(ui);
-    await session.bindExtensions({ uiContext: { ...ui, setStatus: (_key, value) => { statuses.push(value); } } });
+    await session.bindExtensions({ uiContext: {
+      ...ui, setWidget, setStatus: (key, value) => { if (key === "pi-retry") statuses.push(value); },
+    } });
+  } else {
+    t.mock.method(ui, "setWidget", setWidget);
   }
-  return { session, requests, statuses };
+  return { session, requests, statuses, widgets };
 }
 
 for (const example of [
@@ -199,6 +234,50 @@ test("an extension continuation after exhaustion retains the failure in context"
   assert.ok(requests[1] - requests[0] < 500, "exhaustion must not delay a separate continuation");
 });
 
+test("the supplementary countdown refreshes from the monotonic deadline", { timeout: 5000 }, async (t) => {
+  const start = 10_000;
+  let elapsed = 0;
+  t.mock.method(performance, "now", () => start + elapsed);
+  let reached!: () => void;
+  const retryContext = new Promise<void>((resolve) => { reached = resolve; });
+  let calls = 0;
+  const { session, requests, widgets, statuses } = await setup(t, (pi) => {
+    pi.on("context", () => {
+      if (++calls !== 2) return;
+      assert.deepEqual(widgets, [], "do not show a countdown during native backoff");
+      t.mock.timers.enable({ apis: ["setTimeout"] });
+      reached();
+    });
+  }, { ui: true, errorText: "API error (502): origin unavailable",
+    config: { include: [{ match: "502", waitMs: 3_600_000 }] } });
+  const prompt = session.prompt("Retry after the long cooldown.");
+  try {
+    await retryContext;
+    await nextTurn();
+    const shownTime = () => widgets.at(-1)?.lines?.[0].match(/waiting (\d+:\d+)/)?.[1];
+    assert.equal(shownTime(), "60:00");
+
+    elapsed = 3_539_999; // A delayed render must skip directly to the current remainder.
+    t.mock.timers.tick(1000);
+    assert.equal(shownTime(), "01:01");
+    elapsed++;
+    t.mock.timers.tick(1);
+    assert.equal(shownTime(), "01:00");
+    elapsed += 1000;
+    t.mock.timers.tick(1000);
+    assert.equal(shownTime(), "00:59");
+    elapsed = 3_599_500;
+    t.mock.timers.tick(1000);
+    assert.equal(shownTime(), "00:01");
+  } finally {
+    await session.abort();
+    await prompt;
+  }
+  assert.equal(requests.length, 1);
+  assert.deepEqual(statuses, []);
+  assertCountdownWidgets(widgets);
+});
+
 for (const [label, options] of [
   ["server hint", { http: true, retryAfter: 1 }],
   ["Devin cooldown", { errorText: devinCooldownText }],
@@ -209,7 +288,7 @@ for (const [label, options] of [
     let calls = 0;
     let observedAbort = false;
     const errors: string[] = [];
-    const { session, requests, statuses } = await setup(t, (pi) => {
+    const { session, requests, widgets } = await setup(t, (pi) => {
       pi.on("message_end", (event) => {
         if (event.message.role === "assistant" && event.message.errorMessage) errors.push(event.message.errorMessage);
       });
@@ -226,25 +305,25 @@ for (const [label, options] of [
     await prompt;
     assert.equal(observedAbort, true, `errors seen: ${JSON.stringify(errors)}`);
     assert.equal(requests.length, 1);
-    assert.ok(statuses.some((value) => value?.includes("Retry cooldown")));
-    assert.equal(statuses.at(-1), undefined);
+    assertCountdownWidgets(widgets);
   });
 }
 
 test("Devin cooldown delays the provider request and counts native backoff", { timeout: 5000 }, async (t) => {
   let failedAt = 0;
-  const { session, requests, statuses } = await setup(t, (pi) => {
+  const { session, requests, widgets } = await setup(t, (pi) => {
     pi.on("message_end", (event) => {
       if (event.message.role === "assistant" && event.message.stopReason === "error") failedAt = performance.now();
     });
-  }, { errorText: devinCooldownText, delayMs: 500, ui: true, config: { defaultRetry: false, clearDefaults: true } });
+  }, { errorText: devinCooldownText, delayMs: 500, ui: true, config: { defaultRetry: false, clearDefaults: true },
+    onWidget() { throw new Error("UI torn down"); },
+  });
   await session.prompt("Retry the local provider after its Devin cooldown.");
   assert.equal(requests.length, 2);
   const interval = requests[1] - failedAt;
   assert.ok(interval >= 999, `retry arrived before the Devin deadline: ${interval}ms`);
   assert.ok(interval < 1350, `native and Devin waits were added: ${interval}ms`);
-  assert.ok(statuses.some((value) => value?.includes("Retry cooldown")));
-  assert.equal(statuses.at(-1), undefined);
+  assertCountdownWidgets(widgets);
 });
 
 test("new Devin failures with the same elapsed clock each get a countdown within Pi's retry budget", { timeout: 5000 }, async (t) => {
@@ -252,7 +331,7 @@ test("new Devin failures with the same elapsed clock each get a countdown within
   const since = performance.now();
   t.mock.method(Date, "now", () => start + Math.floor(performance.now() - since));
   const failures: number[] = [];
-  const { session, requests, statuses } = await setup(t, (pi) => {
+  const { session, requests, widgets } = await setup(t, (pi) => {
     pi.on("message_end", (event) => {
       if (event.message.role === "assistant" && event.message.stopReason === "error") failures.push(performance.now());
     });
@@ -266,8 +345,7 @@ test("new Devin failures with the same elapsed clock each get a countdown within
   for (let i = 1; i < requests.length; i++) {
     assert.ok(requests[i] - failures[i - 1] >= 999, `retry ${i} did not wait for its own countdown`);
   }
-  assert.equal(statuses.filter((value) => value?.includes("Retry cooldown")).length, 2);
-  assert.equal(statuses.at(-1), undefined);
+  assertCountdownWidgets(widgets, 2);
 });
 
 test("a duplicate Devin failure crossing the minute end keeps its original wait", { timeout: 5000 }, async (t) => {
@@ -326,7 +404,7 @@ for (const example of [
   test(`actual HTTP retry timing: ${example.name}`, async (t) => {
     let failedAt = 0;
     let originalError = "";
-    const { session, requests, statuses } = await setup(t, (pi) => {
+    const { session, requests, widgets } = await setup(t, (pi) => {
       pi.on("message_end", (event) => {
         if (!failedAt && event.message.role === "assistant" && event.message.stopReason === "error") {
           failedAt = performance.now();
@@ -350,10 +428,7 @@ for (const example of [
     assert.ok(interval < example.expected + 90, `waits were added or precedence changed: ${interval}ms`);
     if (example.rawBody) assert.match(originalError, /no body/);
     else assert.match(originalError, /retry_after/);
-    if (example.expected > example.native) {
-      assert.ok(statuses.some((value) => value?.includes("Retry cooldown")));
-      assert.equal(statuses.at(-1), undefined);
-    } else assert.deepEqual(statuses, []);
+    assertCountdownWidgets(widgets, example.expected > example.native ? 1 : 0);
     t.diagnostic(`Observed ${Math.round(interval)}ms from finalized error; body ${example.rawBody ? "omitted by SDK" : "visible"}`);
   });
 }
@@ -384,7 +459,7 @@ test("default-eligible server waiting counts native backoff without an include m
   const errorText = 'custom gateway failure {"retry_after":0.3}';
   assert.equal(isRetryableAssistantError(response(true, errorText)), false);
   let failedAt = 0;
-  const { session, requests, statuses } = await setup(t, (pi) => {
+  const { session, requests, widgets } = await setup(t, (pi) => {
     pi.on("message_end", (event) => {
       if (event.message.role === "assistant" && event.message.stopReason === "error") failedAt = performance.now();
     });
@@ -394,8 +469,7 @@ test("default-eligible server waiting counts native backoff without an include m
   const interval = requests[1] - failedAt;
   assert.ok(interval >= 299, `server wait missing: ${interval}ms`);
   assert.ok(interval < 420, `native and server waits were added: ${interval}ms`);
-  assert.ok(statuses.some((value) => value?.includes("Retry cooldown")));
-  assert.equal(statuses.at(-1), undefined);
+  assertCountdownWidgets(widgets);
   t.diagnostic(`Default-eligible retry waited ${Math.round(interval)}ms; server 300ms, native 150ms`);
 });
 
@@ -403,7 +477,7 @@ for (const maxRetries of [0, 2]) {
   test(`default-eligible failures respect maxRetries=${maxRetries} and clear exhausted waiting`, async (t) => {
     const errorText = 'custom gateway failure {"retry_after":0.25}';
     assert.equal(isRetryableAssistantError(response(true, errorText)), false);
-    const { session, requests, statuses } = await setup(t, () => {}, {
+    const { session, requests, widgets } = await setup(t, () => {}, {
       errorText, maxRetries, failures: maxRetries + 1, delayMs: 10, ui: true,
     });
     await session.prompt("Fail until the native budget is exhausted.");
@@ -414,12 +488,11 @@ for (const maxRetries of [0, 2]) {
       assert.equal(last.stopReason, "error");
       assert.ok(last.errorMessage?.startsWith(errorText));
     }
-    assert.equal(statuses.filter((value) => value?.includes("Retry cooldown")).length, maxRetries);
     const freshAt = performance.now();
     await session.prompt("This fresh request must not inherit the exhausted cooldown.");
     assert.equal(requests.length, maxRetries + 2);
     assert.ok(requests.at(-1)! - freshAt < 200, "exhausted waiting leaked to a fresh request");
-    assert.equal(statuses.at(-1), undefined);
+    assertCountdownWidgets(widgets, maxRetries);
   });
 }
 
@@ -440,20 +513,22 @@ test("each failed retry establishes a fresh minimum interval", async (t) => {
 
 for (const action of ["reload", "dispose"] as const) {
   test(`${action} releases an active cooldown without sending the canceled request`, { timeout: 5000 }, async (t) => {
-    let reached!: () => void;
-    const waiting = new Promise<void>((resolve) => { reached = resolve; });
-    let calls = 0;
-    const { session, requests, statuses } = await setup(t, (pi) => {
-      pi.on("context", () => { if (++calls === 2) reached(); });
-    }, { ui: true, config: { include: [{ match: "502", waitMs: 1000 }] } });
+    let shown!: () => void;
+    const visible = new Promise<void>((resolve) => { shown = resolve; });
+    const { session, requests, widgets } = await setup(t, () => {}, {
+      ui: true, config: { include: [{ match: "502", waitMs: 1500 }] },
+      onWidget: (lines) => { if (lines) shown(); },
+    });
     const prompt = session.prompt("Replace this waiting runtime.");
-    await waiting;
-    await sleep(20);
+    await visible;
     if (action === "reload") await session.reload();
     else session.dispose();
     await Promise.allSettled([prompt]);
     assert.equal(requests.length, 1);
-    assert.equal(statuses.at(-1), undefined);
+    assertCountdownWidgets(widgets);
+    const updates = widgets.length;
+    await sleep(550); // Let any refresh queued at the next second boundary run.
+    assert.equal(widgets.length, updates);
   });
 }
 
@@ -465,7 +540,7 @@ test("a long configured cooldown is cancellable without overflowing a platform t
   const onWarning = (warning: Error) => { if (warning.name === "TimeoutOverflowWarning") warnings.push(warning.message); };
   process.on("warning", onWarning);
   t.after(() => { process.off("warning", onWarning); });
-  const { session, requests } = await setup(t, (pi) => {
+  const { session, requests, widgets } = await setup(t, (pi) => {
     pi.on("context", () => { if (++calls === 2) reached(); });
   }, { config: { include: [{ match: "502", waitMs: Number.MAX_SAFE_INTEGER }] } });
   const prompt = session.prompt("Cancel this long cooldown.");
@@ -474,6 +549,7 @@ test("a long configured cooldown is cancellable without overflowing a platform t
   await session.abort();
   await prompt;
   assert.equal(requests.length, 1);
+  assert.deepEqual(widgets, [], "headless waits must not render a widget");
   assert.deepEqual(warnings, []);
 });
 
@@ -481,7 +557,7 @@ test("a cancelled cooldown is forgotten by the next non-message run", { timeout:
   let reached!: () => void;
   const waiting = new Promise<void>((resolve) => { reached = resolve; });
   let calls = 0;
-  const { session, requests, statuses } = await setup(t, (pi) => {
+  const { session, requests, widgets } = await setup(t, (pi) => {
     pi.on("context", () => { if (++calls === 2) reached(); });
   }, { ui: true, failures: 2, config: { include: [{ match: "502", waitMs: 1000 }] } });
   const prompt = session.prompt("Cancel, then continue through a custom-message turn.");
@@ -490,6 +566,7 @@ test("a cancelled cooldown is forgotten by the next non-message run", { timeout:
   await session.abort();
   await prompt;
   assert.equal(requests.length, 1);
+  assertCountdownWidgets(widgets);
   const freshAt = performance.now();
   // Watchdog-style continuation: custom message, no pi-retry clear() on this path.
   await session.sendCustomMessage(
@@ -501,5 +578,5 @@ test("a cancelled cooldown is forgotten by the next non-message run", { timeout:
   assert.ok(requests.length <= 3);
   const interval = requests[1] - freshAt;
   assert.ok(interval < 500, `cancelled cooldown leaked into the next run: ${interval}ms`);
-  assert.equal(statuses.at(-1), undefined);
+  assert.equal(widgets.at(-1)?.lines, undefined);
 });

@@ -269,7 +269,7 @@ function sameFailure(a: AssistantMessage, b: AssistantMessage): boolean {
 export default function retry(pi: ExtensionAPI, agentDir = getAgentDir()): void {
   const config = loadConfig(agentDir);
   let pending: { message: AssistantMessage; sessionId: string; since: number; waitMs: number } | undefined;
-  let waiting: { controller: AbortController; abortRequest: () => void; clearStatus: () => void } | undefined;
+  let waiting: { controller: AbortController; abortRequest: () => void; clearCountdown: () => void } | undefined;
 
   const clear = () => {
     pending = undefined;
@@ -278,7 +278,7 @@ export default function retry(pi: ExtensionAPI, agentDir = getAgentDir()): void 
     if (active) {
       // Invalidation must cancel the request as well as release its cooldown.
       try { active.abortRequest(); }
-      finally { active.controller.abort(); active.clearStatus(); }
+      finally { active.controller.abort(); active.clearCountdown(); }
     }
   };
 
@@ -312,39 +312,53 @@ export default function retry(pi: ExtensionAPI, agentDir = getAgentDir()): void 
 
     const requestSignal = ctx.signal;
     const ui = ctx.hasUI ? ctx.ui : undefined;
-    const status = (value?: string) => {
-      try { ui?.setStatus("pi-retry", value); }
+    const widget = (line?: string) => {
+      try { ui?.setWidget("pi-retry", line === undefined ? undefined : [line], { placement: "aboveEditor" }); }
       catch { /* UI teardown must not affect waiting or cancellation. */ }
     };
-    let statusCleared = false;
+    let refresh: ReturnType<typeof setTimeout> | undefined;
+    let visible = false;
     const active = {
       controller: new AbortController(),
       abortRequest: () => { if (!requestSignal?.aborted) ctx.abort(); },
-      clearStatus: () => {
-        if (statusCleared) return;
-        statusCleared = true;
-        status();
+      clearCountdown: () => {
+        clearTimeout(refresh);
+        if (!visible) return;
+        visible = false;
+        if (!waiting || waiting === active) widget();
       },
     };
     waiting = active;
     const signal = requestSignal ? AbortSignal.any([requestSignal, active.controller.signal]) : active.controller.signal;
-    signal.addEventListener("abort", active.clearStatus, { once: true });
-    status(`Retry cooldown: waiting ${Math.ceil(remaining() / 1000)}s (Esc to cancel)`);
+    const paint = () => {
+      if (signal.aborted || waiting !== active) return;
+      const ms = remaining();
+      const seconds = Math.ceil(ms / 1000);
+      if (seconds === 0) return active.clearCountdown();
+      const minutes = String(Math.floor(seconds / 60)).padStart(2, "0");
+      const remainder = String(seconds % 60).padStart(2, "0");
+      // Refresh at the next displayed second; the wait itself handles expiry.
+      if (seconds > 1) refresh = setTimeout(paint, Math.ceil(ms - (seconds - 1) * 1000));
+      visible = true;
+      widget(`Retry cooldown: waiting ${minutes}:${remainder} (Esc to cancel)`);
+    };
+    signal.addEventListener("abort", active.clearCountdown, { once: true });
     try {
+      if (ui) paint();
       while (remaining() > 0 && !signal.aborted) {
         await sleep(Math.min(2147483647, Math.ceil(remaining())), undefined, { signal });
       }
     } catch (error) {
       if (!signal.aborted) throw error;
     } finally {
-      signal.removeEventListener("abort", active.clearStatus);
+      signal.removeEventListener("abort", active.clearCountdown);
       if (waiting === active) {
         waiting = undefined;
         // A user abort ends this failure's recovery: drop the retained
         // cooldown so a later unrelated run cannot inherit the stale wait.
         if (signal.aborted) pending = undefined;
-        active.clearStatus();
       }
+      active.clearCountdown();
     }
   });
 
