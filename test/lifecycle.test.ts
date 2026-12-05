@@ -529,13 +529,30 @@ async function retryIntervals(t: TestContext, options: Parameters<typeof setup>[
   return { intervals: failures.map((time, i) => requests[i + 1] - time), countdowns };
 }
 
-test("distinct identical gateway failures use native timing and then 30/60/120/120 seconds", { timeout: 5000 }, async (t) => {
-  const { intervals, countdowns } = await retryIntervals(t, { failures: 5, maxRetries: 5,
+test("distinct identical gateway failures use native timing and then climb 30/60/120/180/240/300/300 seconds", { timeout: 10000 }, async (t) => {
+  const { intervals, countdowns } = await retryIntervals(t, { failures: 8, maxRetries: 8,
     // A short native retry can finish in the same wall-clock millisecond.
     failedResponse: () => ({ ...response(true, gatewayAuthFailure), timestamp: 1 }),
   });
-  assert.deepEqual(intervals, [1_000, 30_000, 60_000, 120_000, 120_000]);
-  assert.deepEqual(countdowns, ["waiting 00:29", "waiting 00:59", "waiting 01:59", "waiting 01:59"]);
+  assert.deepEqual(intervals, [1_000, 30_000, 60_000, 120_000, 180_000, 240_000, 300_000, 300_000]);
+  assert.deepEqual(countdowns, ["waiting 00:29", "waiting 00:59", "waiting 01:59", "waiting 02:59", "waiting 03:59", "waiting 04:59", "waiting 04:59"]);
+});
+
+test("non-adjacent repetitions count toward the signature fallback", { timeout: 5000 }, async (t) => {
+  const alternating = "OpenAI API error (520): 520 status code (no body)";
+  const { intervals } = await retryIntervals(t, { failures: 5, maxRetries: 5,
+    failedResponse(attempt) {
+      return response(true, attempt % 2 === 1 ? gatewayAuthFailure : alternating);
+    },
+  });
+  assert.deepEqual(intervals, [1_000, 1_000, 30_000, 30_000, 60_000]);
+});
+
+test("never-repeating errors escalate by streak position alone", { timeout: 5000 }, async (t) => {
+  const { intervals } = await retryIntervals(t, { failures: 7, maxRetries: 7,
+    failedResponse(attempt) { return response(true, `transient gateway failure ${attempt}`); },
+  });
+  assert.deepEqual(intervals, [1_000, 1_000, 30_000, 30_000, 60_000, 60_000, 120_000]);
 });
 
 test("duplicate finalized failures do not advance or extend the fallback", { timeout: 5000 }, async (t) => {
@@ -546,7 +563,7 @@ test("duplicate finalized failures do not advance or extend the fallback", { tim
 });
 
 for (const changed of ["text", "provider", "model"] as const) {
-  test(`a change in error ${changed} starts a new fallback streak`, { timeout: 5000 }, async (t) => {
+  test(`a change in error ${changed} resets the signature but is floored by streak position`, { timeout: 5000 }, async (t) => {
     const { intervals } = await retryIntervals(t, { failures: 4, maxRetries: 4, failedResponse(attempt) {
       const message = response(true, gatewayAuthFailure);
       if (attempt >= 3) {
@@ -556,7 +573,9 @@ for (const changed of ["text", "provider", "model"] as const) {
       }
       return message;
     } });
-    assert.deepEqual(intervals, [1_000, 30_000, 1_000, 30_000]);
+    // The changed signature is novel (occurrence count one), but positions three and four
+    // floor the level at ceil(position / 2) = 2, so the third interval is 30 seconds, not free.
+    assert.deepEqual(intervals, [1_000, 30_000, 30_000, 30_000]);
   });
 }
 

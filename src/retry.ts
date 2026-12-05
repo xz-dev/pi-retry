@@ -278,13 +278,14 @@ function sameFailure(a: AssistantMessage, b: AssistantMessage): boolean {
     a.provider === b.provider && a.model === b.model && a.api === b.api;
 }
 
-const FALLBACK_WAITS_MS = [0, 30_000, 60_000, 120_000];
+const FALLBACK_WAITS_MS = [0, 30_000, 60_000, 120_000, 180_000, 240_000, 300_000];
 
 type RetryFailure = {
   message: AssistantMessage;
   originalText: string;
   sessionId: string;
-  count: number;
+  occurrences: Map<string, number>;
+  position: number;
   retrying?: true;
   cooldown?: { since: number; waitMs: number };
 };
@@ -322,10 +323,18 @@ export default function retry(pi: ExtensionAPI, agentDir = getAgentDir()): void 
         previous = undefined;
       } else {
         const originalText = eligible.errorMessage!;
-        const count = last?.retrying && last.message.provider === message.provider && last.message.model === message.model &&
-          last.originalText === originalText ? Math.min(last.count + 1, FALLBACK_WAITS_MS.length) : 1;
-        const waitMs = preferredWaitMs(eligible, config, observedAt) ?? FALLBACK_WAITS_MS[count - 1];
-        previous = { message, originalText, sessionId, count, cooldown: waitMs ? { since, waitMs } : undefined };
+        // The streak continues only across Pi's automatic retry boundary; provider, model,
+        // and error text live in the signature, not in the continuation test. The occurrences
+        // map is shared by reference along the chain and dies with it on every reset path.
+        const streak = last?.retrying ? last : undefined;
+        const occurrences = streak?.occurrences ?? new Map<string, number>();
+        const position = (streak?.position ?? 0) + 1;
+        const signature = JSON.stringify([message.provider, message.model, originalText]);
+        const repeated = (occurrences.get(signature) ?? 0) + 1;
+        occurrences.set(signature, repeated);
+        const level = Math.min(Math.max(repeated, Math.ceil(position / 2)), FALLBACK_WAITS_MS.length);
+        const waitMs = preferredWaitMs(eligible, config, observedAt) ?? FALLBACK_WAITS_MS[level - 1];
+        previous = { message, originalText, sessionId, occurrences, position, cooldown: waitMs ? { since, waitMs } : undefined };
       }
     }
     assistantStarted = false;
