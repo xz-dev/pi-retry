@@ -12,6 +12,7 @@ import {
   type ExtensionAPI,
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
+import { getProcessMainRoleHub, type MainRoleHub, type MainRoleAttachment } from "./main-role.js";
 
 export const CONFIG_FILE = "pi-retry.json";
 export const DEFAULT_INCLUDE = [
@@ -36,6 +37,7 @@ export type IncludeRule = string | { match: string; waitMs: number };
 
 export interface RetryConfig {
   defaultRetry: boolean;
+  foreverRetry: boolean;
   exclude: string[];
   include: IncludeRule[];
   compact: string[];
@@ -60,20 +62,21 @@ const PROTECTED_LIMIT_PATTERN =
 
 export function loadConfig(agentDir = getAgentDir()): RetryConfig {
   const path = join(agentDir, CONFIG_FILE);
-  const disabled: RetryConfig = { defaultRetry: false, exclude: [], include: [], compact: [], disabled: true };
+  const disabled: RetryConfig = { defaultRetry: false, foreverRetry: false, exclude: [], include: [], compact: [], disabled: true };
   try {
     const value: unknown = existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : {};
     if (!value || typeof value !== "object" || Array.isArray(value)) return disabled;
 
-    const { defaultRetry = true, exclude = [], include = [], compact = [], clearDefaults = false } = value as {
+    const { defaultRetry = true, foreverRetry = true, exclude = [], include = [], compact = [], clearDefaults = false } = value as {
       defaultRetry?: unknown;
+      foreverRetry?: unknown;
       exclude?: unknown;
       include?: unknown;
       compact?: unknown;
       clearDefaults?: unknown;
     };
     if (
-      typeof defaultRetry !== "boolean" || typeof clearDefaults !== "boolean" ||
+      typeof defaultRetry !== "boolean" || typeof foreverRetry !== "boolean" || typeof clearDefaults !== "boolean" ||
       !Array.isArray(exclude) || exclude.some((item) => typeof item !== "string") ||
       !Array.isArray(include) || !include.every(isIncludeRule) ||
       !Array.isArray(compact) || compact.some((item) => typeof item !== "string")
@@ -84,6 +87,7 @@ export function loadConfig(agentDir = getAgentDir()): RetryConfig {
       : { match: rule.match.trim(), waitMs: rule.waitMs });
     return {
       defaultRetry,
+      foreverRetry,
       exclude: exclude.map((item) => item.trim()).filter(Boolean),
       include: [...(clearDefaults ? [] : DEFAULT_INCLUDE), ...rules.filter((rule) => matchText(rule).length > 0)],
       compact: [...(clearDefaults ? [] : DEFAULT_COMPACT), ...compact.map((item) => item.trim()).filter(Boolean)],
@@ -290,11 +294,70 @@ type RetryFailure = {
   cooldown?: { since: number; waitMs: number };
 };
 
-export default function retry(pi: ExtensionAPI, agentDir = getAgentDir()): void {
+type RetryLimit = number | "forever";
+type RetryLimitContext = ExtensionContext & {
+  setRetryLimit?: (limit: RetryLimit | undefined) => void;
+};
+
+export interface RetryExtensionOptions {
+  readonly hub?: MainRoleHub;
+}
+
+/** Feature-detect the host's per-session retry-limit override; old hosts are a no-op. */
+function setHostRetryLimit(ctx: ExtensionContext, limit: RetryLimit | undefined): boolean {
+  const setRetryLimit = (ctx as RetryLimitContext).setRetryLimit;
+  if (typeof setRetryLimit !== "function") return false;
+  try {
+    setRetryLimit.call(ctx, limit);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export default function retry(pi: ExtensionAPI, agentDir = getAgentDir(), options: RetryExtensionOptions = {}): void {
   const config = loadConfig(agentDir);
+  const roleHub = options.hub ?? getProcessMainRoleHub();
+  let roleAttachment: MainRoleAttachment | undefined;
+  let roleContext: ExtensionContext | undefined;
+  let retryLimitApplied = false;
   let previous: RetryFailure | undefined;
   let assistantStarted = false;
   let waiting: { controller: AbortController; abortRequest: () => void; clearCountdown: () => void } | undefined;
+
+  const releaseRetryLimit = () => {
+    if (!retryLimitApplied) return;
+    retryLimitApplied = false;
+    if (roleContext !== undefined) setHostRetryLimit(roleContext, undefined);
+  };
+
+  const acquireRetryLimit = () => {
+    if (retryLimitApplied || roleContext === undefined || config.disabled || !config.foreverRetry) return;
+    if (!retrySettings(roleContext, agentDir).enabled) return;
+    if (setHostRetryLimit(roleContext, "forever")) retryLimitApplied = true;
+  };
+
+  const detachRole = () => {
+    if (roleAttachment === undefined) return;
+    const attachment = roleAttachment;
+    roleAttachment = undefined;
+    roleHub.detach(attachment);
+  };
+
+  const attachRole = (ctx: ExtensionContext) => {
+    detachRole();
+    roleContext = ctx;
+    roleAttachment = roleHub.attach({
+      instance: {},
+      sessionId: ctx.sessionManager.getSessionId(),
+      sessionFile: ctx.sessionManager.getSessionFile() ?? undefined,
+      parentSession: ctx.sessionManager.getHeader()?.parentSession,
+      hasUI: ctx.hasUI,
+    }, {
+      acquire: acquireRetryLimit,
+      clear: releaseRetryLimit,
+    });
+  };
 
   const clear = () => {
     previous = undefined;
@@ -416,9 +479,16 @@ export default function retry(pi: ExtensionAPI, agentDir = getAgentDir()): void 
     else if (event.message.role === "user" || event.message.role === "custom") clear();
   });
   pi.on("model_select", () => { previous = undefined; });
-  pi.on("session_start", clear);
+  pi.on("session_start", (_event, ctx) => {
+    clear();
+    attachRole(ctx);
+  });
   pi.on("session_tree", clear);
-  pi.on("session_shutdown", clear);
+  pi.on("session_shutdown", () => {
+    clear();
+    detachRole();
+    roleContext = undefined;
+  });
   pi.on("agent_settled", clear);
   // Newer Pi hosts can request a message-free continuation here. Older hosts never emit this public event.
   Reflect.apply(pi.on, pi, ["agent_before_settle", clear]);

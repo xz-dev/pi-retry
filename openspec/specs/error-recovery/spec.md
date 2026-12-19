@@ -191,7 +191,7 @@ The configuration SHALL accept optional boolean `clearDefaults`, defaulting to `
 
 ### Requirement: Literal matching and fail-closed validation
 
-The extension SHALL trim include strings, include-object `match` strings, exclude strings, and compact strings; ignore otherwise valid entries with blank match strings; and match nonblank strings as case-insensitive literal substrings rather than regular expressions. The configuration root MUST be a JSON object. A supplied `include` MUST be an array of strings or objects with a string `match` and a non-negative safe-integer `waitMs`. Both object fields MUST be present. Supplied `exclude` and `compact` values MUST be arrays containing only strings. Supplied `defaultRetry` and `clearDefaults` values MUST be booleans. Omitted `defaultRetry` SHALL resolve to `true`; an omitted exclude array SHALL resolve to an empty list. Unrecognized object properties SHALL have no effect.
+The extension SHALL trim include strings, include-object `match` strings, exclude strings, and compact strings; ignore otherwise valid entries with blank match strings; and match nonblank strings as case-insensitive literal substrings rather than regular expressions. The configuration root MUST be a JSON object. A supplied `include` MUST be an array of strings or objects with a string `match` and a non-negative safe-integer `waitMs`. Both object fields MUST be present. Supplied `exclude` and `compact` values MUST be arrays containing only strings. Supplied `defaultRetry`, `foreverRetry`, and `clearDefaults` values MUST be booleans. Omitted `defaultRetry` SHALL resolve to `true`; omitted `foreverRetry` SHALL resolve to `true`; an omitted exclude array SHALL resolve to an empty list. Unrecognized object properties SHALL have no effect.
 
 Invalid JSON, invalid recognized values, or an error reading an existing configuration SHALL disable all extension-added classification, including default-on classification and compaction normalization, and all extension-added waiting without breaking Pi. The extension SHALL NOT silently fall back to built-in rules or partially apply valid fields from an invalid configuration. Invalid server-provided retry hints SHALL NOT invalidate otherwise valid user configuration.
 
@@ -212,12 +212,12 @@ Invalid JSON, invalid recognized values, or an error reading an existing configu
 #### Scenario: Reject malformed recognized values
 
 - **WHEN** the configuration is any of `null`, `[]`, `{ "include": [520] }`, `{ "compact": null }`, or `{ "clearDefaults": "false" }`
-- **THEN** all extension-added classification and waiting are disabled
+- **THEN** all extension-added classification, waiting, and retry-limit requests are disabled
 - **AND** Pi continues without pi-retry recovery hints
 
 #### Scenario: Reject invalid new fields without restoring defaults
 
-- **WHEN** the configuration supplies a non-boolean `defaultRetry`, including `null`, `0`, or `"false"`, or supplies `exclude` as `null`, a scalar, or an array containing a number or object
+- **WHEN** the configuration supplies a non-boolean `defaultRetry` or `foreverRetry`, including `null`, `0`, or `"false"`, or supplies `exclude` as `null`, a scalar, or an array containing a number or object
 - **THEN** the entire extension configuration fails closed
 - **AND** neither omitted default-on behavior, valid sibling rules, nor a server hint restores extension-added recovery or waiting
 
@@ -238,11 +238,48 @@ Invalid JSON, invalid recognized values, or an error reading an existing configu
 - **WHEN** an include object is `{ "match": "  ", "waitMs": 60000 }`
 - **THEN** it matches no error and supplies no waiting override
 
+### Requirement: Main-agent default unlimited retry
+
+The configuration SHALL accept optional boolean `foreverRetry`, defaulting to `true`. When configuration is valid, `foreverRetry` is `true`, file-backed Pi retry is enabled, and the host extension context exposes `ctx.setRetryLimit`, pi-retry SHALL request `ctx.setRetryLimit("forever")` for the process-local main agent only. On hosts without `setRetryLimit`, the extension SHALL be a no-op for this behavior. Child sessions, private forks, and cross-process child sessions SHALL NOT become main or receive unlimited retry. Main identity SHALL be tracked with generation-fenced cleanup: when main exits or switches, its own limit SHALL be cleared before a new owner acquires it, and an old owner's shutdown SHALL NOT release a newer owner. When `foreverRetry` is `false`, when configuration is disabled, or when Pi's global retry is disabled, the extension SHALL NOT set a limit. Existing cooldown, error classification, and double-Esc cancellation semantics SHALL remain unchanged.
+
+#### Scenario: Main session requests unlimited retry
+
+- **GIVEN** a valid configuration with default `foreverRetry` and enabled file-backed Pi retry
+- **WHEN** the main extension session starts with a host that supports `ctx.setRetryLimit`
+- **THEN** the extension calls `ctx.setRetryLimit("forever")` once for that main context
+- **AND** it does not change saved settings or implement its own retry loop
+
+#### Scenario: Opting out or disabling retry
+
+- **GIVEN** `foreverRetry: false`, invalid configuration, or file-backed Pi retry disabled
+- **WHEN** a main session starts
+- **THEN** the extension does not call `ctx.setRetryLimit("forever")`
+- **AND** existing classification, cooldown, and cancellation behavior remain unchanged
+
+#### Scenario: Old host has no retry-limit contract
+
+- **GIVEN** the extension context does not expose `ctx.setRetryLimit`
+- **WHEN** the main session starts and later shuts down
+- **THEN** the extension completes without an error or a limit request
+
+#### Scenario: Child and private sessions never inherit unlimited retry
+
+- **GIVEN** an in-process child session, private fork, or cross-process subagent child session
+- **WHEN** it starts while a main session exists or after the main session exits
+- **THEN** it does not receive `ctx.setRetryLimit("forever")`
+
+#### Scenario: Main switch clears old before acquiring new
+
+- **GIVEN** a headless main is being replaced by a UI main or shut down while another eligible main survives
+- **WHEN** ownership changes
+- **THEN** the old main context clears its limit before the new main context sets `"forever"`
+- **AND** a later shutdown of the old instance does not clear the new owner's limit
+
 ### Requirement: Native retry delegation
 
 For a finalized assistant message with `stopReason` equal to `error` and a nonempty error message, the extension SHALL add a native-recognizable retry hint only if its configuration is valid, `defaultRetry` is `true` or an active include rule matches, file-backed Pi retry is enabled for the session, and the error is neither extension-excluded, protected, a context overflow, a compact-rule match, already native-retryable, nor already marked by pi-retry. Native retry exclusions exposed by the host SHALL NOT be bypassed.
 
-The original error text SHALL remain visible. Classification SHALL be idempotent. Pi SHALL retain ownership of retry attempts, native backoff, and continuation. The extension SHALL NOT implement an independent retry loop or watchdog, change Pi's retry settings, or issue a replacement model request. Neither an extension exclude match nor `defaultRetry: false` SHALL veto a native retry. The extension SHALL only add cancellable remaining-time waiting for an eligible native retry under the minimum-wait requirements below. Native recognition SHALL NOT prevent evaluation of waiting rules or JSON server hints unless extension exclusions or existing recovery protections prohibit extension waiting. For embedded SDK hosts whose injected policy differs from file-backed settings, the extension SHALL NOT claim to detect the injected policy.
+The original error text SHALL remain visible. Classification SHALL be idempotent. Pi SHALL retain ownership of retry attempts, native backoff, and continuation. The extension SHALL NOT implement an independent retry loop or watchdog, change Pi's saved retry settings, or issue a replacement model request; the explicit main-agent `setRetryLimit` request above is the sole exception. Neither an extension exclude match nor `defaultRetry: false` SHALL veto a native retry. The extension SHALL only add cancellable remaining-time waiting for an eligible native retry under the minimum-wait requirements below. Native recognition SHALL NOT prevent evaluation of waiting rules or JSON server hints unless extension exclusions or existing recovery protections prohibit extension waiting. For embedded SDK hosts whose injected policy differs from file-backed settings, the extension SHALL NOT claim to detect the injected policy.
 
 #### Scenario: Classify an otherwise unrecognized transient error once
 
@@ -277,14 +314,14 @@ The original error text SHALL remain visible. Classification SHALL be idempotent
 
 #### Scenario: Default-on classification cannot increase the native retry budget
 
-- **GIVEN** Pi retry is enabled with `maxRetries: 2` and each main-agent request returns an otherwise eligible error recognized only through pi-retry's default-on policy
+- **GIVEN** Pi retry is enabled with `maxRetries: 2`, `foreverRetry` is `false` or the host has no `setRetryLimit`, and each main-agent request returns an otherwise eligible error recognized only through pi-retry's default-on policy
 - **WHEN** the initial request and two native retries fail without any separate continuation or provider-internal retry
 - **THEN** exactly three main-agent provider requests occur and the run ends with the failure
 - **AND** pi-retry starts no additional attempt or continuation
 
 #### Scenario: Exhausted native budget stays exhausted
 
-- **GIVEN** Pi retry is enabled with `maxRetries: 0`
+- **GIVEN** Pi retry is enabled with `maxRetries: 0`, `foreverRetry` is `false` or the host has no `setRetryLimit`
 - **WHEN** an otherwise eligible error receives an extension retry hint through the default-on policy
 - **THEN** Pi sends no retry request
 - **AND** any extension waiting state cannot revive the budget or delay an unrelated subsequent request

@@ -21,6 +21,7 @@ To exclude errors or add rules, create `$PI_CODING_AGENT_DIR/pi-retry.json` (nor
 ```json
 {
   "defaultRetry": true,
+  "foreverRetry": true,
   "exclude": ["invalid API key", "unsupported model"],
   "include": [{ "match": "custom gateway failure", "waitMs": 60000 }],
   "compact": ["custom input overflow"]
@@ -30,6 +31,7 @@ To exclude errors or add rules, create `$PI_CODING_AGENT_DIR/pi-retry.json` (nor
 All fields are optional:
 
 - `defaultRetry`: boolean, default `true`. Allow additional ordinary retry classification without an include match. Set `false` to require an active include match, including built-ins unless cleared.
+- `foreverRetry`: boolean, default `true`. For the main agent, request unlimited native retries when the host exposes `ctx.setRetryLimit("forever")` and retry is enabled. Set `false` to leave Pi's configured retry budget unchanged. Child sessions and private forks never receive this request.
 - `exclude`: string array, default `[]`. A match prevents pi-retry from adding an ordinary retry hint or any extra wait, even when include also matches. It does **not** stop Pi's own retries or compact recovery.
 - `include`: strings or `{ "match": "...", "waitMs": 60000 }` rules to append to the built-in include list. Strings allow additional classification in include-only mode; objects also set a minimum wait in milliseconds in either mode.
 - `compact`: overflow substrings to append to the built-in compact list, independently of `defaultRetry` and `exclude`.
@@ -81,7 +83,13 @@ Earlier versions ignore the unknown `defaultRetry` and `exclude` fields and retu
 
 The original error remains visible. Compaction recovery requires Pi's `compaction.enabled` setting. Configuration is global only and is read when the extension loads; use `/reload` after changing it.
 
-Invalid JSON, a read error, or an invalid recognized field disables **all extension-added classification and waiting**, including default-on classification, compact normalization, and server-derived waits, instead of falling back to defaults or breaking Pi. `exclude` and `compact` must contain only strings. Each include object requires a string `match` and a non-negative safe-integer `waitMs`; zero is valid. Match strings are trimmed and blank matches are ignored. `defaultRetry` and `clearDefaults` must be booleans. Unknown properties are ignored.
+Invalid JSON, a read error, or an invalid recognized field disables **all extension-added classification and waiting**, including default-on classification, compact normalization, and server-derived waits, instead of falling back to defaults or breaking Pi. `exclude` and `compact` must contain only strings. Each include object requires a string `match` and a non-negative safe-integer `waitMs`; zero is valid. Match strings are trimmed and blank matches are ignored. `defaultRetry`, `foreverRetry`, and `clearDefaults` must be booleans. Unknown properties are ignored.
+
+## Main-agent unlimited retry
+
+When `foreverRetry` is `true`, the configuration is valid, and file-backed Pi retry is enabled, pi-retry asks the host to remove the retry ceiling for the main agent with `ctx.setRetryLimit("forever")`. It clears that request with `ctx.setRetryLimit(undefined)` when the main identity exits or switches. On older hosts without `ctx.setRetryLimit`, the extension does nothing and keeps Pi's configured attempt budget. A disabled global retry setting still prevents retries, and the host must continue respecting it regardless of the requested limit.
+
+Only the process-local main agent receives the request. A process whose `PI_CONTINUE_WATCHDOG_ROOT_PID` points to another process (or whose `PI_SUBAGENT_CHILD` is `1`) is a member and never main. In-process child sessions whose parent session is attached, private decisions without parent metadata, and surviving children on main detach are not promoted to main. Pass the limit through the host's per-session extension context; the extension never edits settings files or implements its own retry loop. Existing cooldown, error classification, and cancellation behavior are unchanged.
 
 ## Minimum waiting intervals
 

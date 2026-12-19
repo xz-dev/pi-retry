@@ -45,7 +45,7 @@ function temporaryAgentDir(t: TestContext): string {
   return directory;
 }
 
-const includeOnly: RetryConfig = { defaultRetry: false, exclude: [], include: [], compact: [] };
+const includeOnly: RetryConfig = { defaultRetry: false, foreverRetry: true, exclude: [], include: [], compact: [] };
 
 const devinCooldown = {
   code: "model_cooldown",
@@ -62,6 +62,7 @@ function gatewayError(body: unknown, status = 429): AssistantMessage {
 
 const expectedDefaults = {
   defaultRetry: true,
+  foreverRetry: true,
   exclude: [],
   include: [
     "OpenAI API error (520): 520 status code (no body)",
@@ -101,6 +102,7 @@ test("partial configuration appends rules unless both default lists are cleared"
     { input: { include: [], compact: [], exclude: [] }, expected: expectedDefaults },
     { input: { defaultRetry: true }, expected: expectedDefaults },
     { input: { defaultRetry: false }, expected: { ...expectedDefaults, defaultRetry: false } },
+    { input: { foreverRetry: false }, expected: { ...expectedDefaults, foreverRetry: false } },
     { input: { clearDefaults: false }, expected: expectedDefaults },
     { input: { unused: true }, expected: expectedDefaults },
     {
@@ -316,7 +318,7 @@ test("invalid configuration fails closed", (t) => {
   const configPath = join(agentDir, "pi-retry.json");
 
   writeFileSync(configPath, "not json");
-  assert.deepEqual(loadConfig(agentDir), { ...includeOnly, disabled: true });
+  assert.deepEqual(loadConfig(agentDir), { ...includeOnly, foreverRetry: false, disabled: true });
 
   for (const value of [
     null, [], false, 520, "invalid",
@@ -324,6 +326,7 @@ test("invalid configuration fails closed", (t) => {
     { compact: [520] }, { include: ["valid"], compact: null },
     { clearDefaults: "false" }, { clearDefaults: null }, { clearDefaults: 0 },
     ...[null, 0, "false", [], {}].map((defaultRetry) => ({ defaultRetry })),
+    ...[null, 0, "false", [], {}].map((foreverRetry) => ({ foreverRetry })),
     ...[null, "failure", [520], [{ match: "failure", waitMs: 0 }]].map((exclude) => ({
       exclude, include: [{ match: "failure", waitMs: 10 }], compact: ["custom overflow"],
     })),
@@ -335,7 +338,7 @@ test("invalid configuration fails closed", (t) => {
     const json = JSON.stringify(value);
     writeFileSync(configPath, json);
     const config = loadConfig(agentDir);
-    assert.deepEqual(config, { ...includeOnly, disabled: true }, json);
+    assert.deepEqual(config, { ...includeOnly, foreverRetry: false, disabled: true }, json);
     assert.equal(classifyError(errorMessage("custom failure"), config, true), undefined, json);
     assert.equal(normalizeContextOverflow(errorMessage("custom overflow"), config.compact), undefined, json);
     assert.equal(selectWaitMs(errorMessage('API error (502): {"retry_after":60}'), config, true), undefined, json);
@@ -345,7 +348,7 @@ test("invalid configuration fails closed", (t) => {
 test("configuration read failures disable both rule sets", (t) => {
   const agentDir = temporaryAgentDir(t);
   mkdirSync(join(agentDir, "pi-retry.json"));
-  assert.deepEqual(loadConfig(agentDir), { ...includeOnly, disabled: true });
+  assert.deepEqual(loadConfig(agentDir), { ...includeOnly, foreverRetry: false, disabled: true });
 });
 
 test("timed include rules preserve explicit zero and literal matching", (t) => {
