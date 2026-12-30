@@ -62,7 +62,7 @@ function assertCountdownWidgets(widgets: WidgetUpdate[], expectedWaits = 1) {
 
 async function setup(t: TestContext, extension: ExtensionFactory, options: {
   maxRetries?: number; retryEnabled?: boolean; http?: boolean; config?: unknown; delayMs?: number; retryAfter?: number;
-  ui?: boolean; rawBody?: boolean; repeatMessageEnd?: boolean | (() => void); errorText?: string; failures?: number;
+  ui?: boolean; rawBody?: boolean; emptyBody?: boolean; repeatMessageEnd?: boolean | (() => void); errorText?: string; failures?: number;
   failedResponse?: (attempt: number) => AssistantMessage;
   onWidget?: (lines: string[] | undefined) => void;
 } = {}) {
@@ -87,7 +87,7 @@ async function setup(t: TestContext, extension: ExtensionFactory, options: {
       requests.push(performance.now());
       response.writeHead(502, { "content-type": "application/json" });
       const body = { detail: "Temporary origin failure", status: 502, retry_after: options.retryAfter ?? 0.1 };
-      response.end(JSON.stringify(options.rawBody ? body : { error: body }));
+      response.end(options.emptyBody ? undefined : JSON.stringify(options.rawBody ? body : { error: body }));
     });
     server.listen(0, "127.0.0.1");
     await once(server, "listening");
@@ -394,12 +394,13 @@ test("queued fresh input has an observable message boundary before its own reque
 
 for (const example of [
   { name: "user override with an SDK-visible body", rawBody: false, waitMs: 250, retryAfter: 0.6, native: 100, expected: 250 },
-  { name: "user override with a top-level body stripped by the SDK", rawBody: true, waitMs: 250, retryAfter: 0.6, native: 100, expected: 250 },
+  { name: "user override with a top-level body", rawBody: true, waitMs: 250, retryAfter: 0.6, native: 100, expected: 250 },
   { name: "visible server hint without an include match", rawBody: false, retryAfter: 0.25, native: 100, expected: 250 },
   { name: "native server waiting with defaultRetry off", rawBody: false, defaultRetry: false, retryAfter: 0.25, native: 100, expected: 250 },
   { name: "native user waiting with defaultRetry off", rawBody: false, defaultRetry: false, waitMs: 250, retryAfter: 0.6, native: 100, expected: 250 },
   { name: "excluded native error ignores user and server waits", rawBody: false, exclude: ["502"], waitMs: 800, retryAfter: 1, native: 100, expected: 100 },
-  { name: "native fallback when the SDK omits the body", rawBody: true, retryAfter: 0.6, native: 100, expected: 100 },
+  { name: "top-level server hint", rawBody: true, retryAfter: 0.6, native: 100, expected: 600 },
+  { name: "native fallback with an empty response", emptyBody: true, native: 100, expected: 100 },
   { name: "explicit zero overrides a visible server hint", rawBody: false, waitMs: 0, retryAfter: 0.6, native: 100, expected: 100 },
   { name: "duplicate observation keeps the original deadline", rawBody: false, waitMs: 250, retryAfter: 0.6, native: 100, expected: 250, repeatMessageEnd: true },
   { name: "native backoff longer than the selected interval", rawBody: false, waitMs: 100, retryAfter: 0.6, native: 300, expected: 300 },
@@ -414,7 +415,7 @@ for (const example of [
           originalError = event.message.errorMessage ?? "";
         }
       });
-    }, { http: true, ui: true, delayMs: example.native, retryAfter: example.retryAfter, rawBody: example.rawBody,
+    }, { http: true, ui: true, delayMs: example.native, retryAfter: example.retryAfter, rawBody: example.rawBody, emptyBody: example.emptyBody,
       repeatMessageEnd: example.repeatMessageEnd,
       config: { defaultRetry: example.defaultRetry ?? true, exclude: example.exclude ?? [],
         include: example.waitMs === undefined ? [] : [{ match: "502", waitMs: example.waitMs }] } });
@@ -429,10 +430,10 @@ for (const example of [
     const interval = requests[1] - failedAt;
     assert.ok(interval >= example.expected - 1, `retry too early: ${interval}ms`);
     assert.ok(interval < example.expected + 90, `waits were added or precedence changed: ${interval}ms`);
-    if (example.rawBody) assert.match(originalError, /no body/);
+    if (example.emptyBody) assert.match(originalError, /no body/);
     else assert.match(originalError, /retry_after/);
     assertCountdownWidgets(widgets, example.expected > example.native ? 1 : 0);
-    t.diagnostic(`Observed ${Math.round(interval)}ms from finalized error; body ${example.rawBody ? "omitted by SDK" : "visible"}`);
+    t.diagnostic(`Observed ${Math.round(interval)}ms from finalized error; body ${example.emptyBody ? "empty" : "visible"}`);
   });
 }
 
@@ -686,9 +687,9 @@ test("each failed retry establishes a fresh minimum interval", async (t) => {
 });
 
 for (const { action, fallback } of [
-  { action: "reload", fallback: false },
+  { action: "abort then reload", fallback: false },
   { action: "dispose", fallback: false },
-  { action: "reload", fallback: true },
+  { action: "abort then reload", fallback: true },
 ] as const) {
   test(`${action} releases an active ${fallback ? "fallback" : "configured"} cooldown without sending the canceled request`, { timeout: 5000 }, async (t) => {
     let shown!: () => void;
@@ -701,8 +702,11 @@ for (const { action, fallback } of [
     });
     const prompt = session.prompt("Replace this waiting runtime.");
     await visible;
-    if (action === "reload") await session.reload();
-    else session.dispose();
+    if (action === "abort then reload") {
+      await assert.rejects(session.reload(), /Wait for the current response/);
+      await session.abort();
+      await session.reload();
+    } else session.dispose();
     await Promise.allSettled([prompt]);
     assert.equal(requests.length, fallback ? 2 : 1);
     assertCountdownWidgets(widgets);

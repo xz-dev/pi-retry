@@ -87,7 +87,9 @@ test("uses built-in recovery rules without creating a configuration file", (t) =
   const config = loadConfig(agentDir);
   assert.deepEqual(config, expectedDefaults);
   assert.equal(existsSync(join(agentDir, "pi-retry.json")), false);
-  assert.ok(classifyError(errorMessage("Error: stream disconnected before completion"), config, true));
+  const disconnected = errorMessage("Error: stream disconnected before completion");
+  assert.ok(isRetryableAssistantError(disconnected));
+  assert.equal(classifyError(disconnected, config, true), undefined);
   assert.ok(classifyError(errorMessage("Error: unexpected EOF."), config, true));
   const overflow = normalizeContextOverflow(errorMessage(config.compact[0]), config.compact);
   assert.ok(overflow);
@@ -136,8 +138,8 @@ test("partial configuration appends rules unless both default lists are cleared"
     assert.deepEqual(config, expected, json);
     assert.equal(readFileSync(configPath, "utf8"), json);
     assert.equal(
-      Boolean(classifyError(errorMessage(expectedDefaults.include[0]), config, true)),
-      expected.defaultRetry || expected.include.includes(expectedDefaults.include[0]),
+      Boolean(classifyError(errorMessage(expectedDefaults.include[1]), config, true)),
+      expected.defaultRetry || expected.include.includes(expectedDefaults.include[1]),
       json,
     );
     assert.equal(
@@ -173,7 +175,7 @@ test("configured include strings append to defaults and match case-insensitively
   const config = loadConfig(agentDir);
   const custom = classifyError(errorMessage("custom transient failure"), config, true);
   const defaultError = classifyError(
-    errorMessage("Error: OpenAI API error (520): 520 status code (no body)"),
+    errorMessage("Error: OpenAI API error (522): 522 status code (no body)"),
     config,
     true,
   );
@@ -185,9 +187,9 @@ test("configured include strings append to defaults and match case-insensitively
 
 test("duplicate configured matches still classify an error exactly once", (t) => {
   const agentDir = temporaryAgentDir(t);
-  writeFileSync(join(agentDir, "pi-retry.json"), JSON.stringify({ defaultRetry: false, include: [expectedDefaults.include[0]] }));
+  writeFileSync(join(agentDir, "pi-retry.json"), JSON.stringify({ defaultRetry: false, include: [expectedDefaults.include[1]] }));
   const message = errorMessage(
-    "Error: OpenAI API error (520): 520 status code (no body)",
+    "Error: OpenAI API error (522): 522 status code (no body)",
   );
   const config = loadConfig(agentDir);
   const first = classifyError(message, config, true);
@@ -207,7 +209,7 @@ test("does not change matching errors when file-backed Pi retry is disabled", (t
   );
 
   const result = classifyErrorForContext(
-    errorMessage("Error: OpenAI API error (520): 520 status code (no body)"),
+    errorMessage("Error: OpenAI API error (522): 522 status code (no body)"),
     loadConfig("/path/that/does/not/exist"),
     { cwd: join(agentDir, "project"), isProjectTrusted: () => false },
     agentDir,
