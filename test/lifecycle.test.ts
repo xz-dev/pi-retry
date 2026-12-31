@@ -62,7 +62,9 @@ function assertCountdownWidgets(widgets: WidgetUpdate[], expectedWaits = 1) {
 
 async function setup(t: TestContext, extension: ExtensionFactory, options: {
   maxRetries?: number; retryEnabled?: boolean; http?: boolean; config?: unknown; delayMs?: number; retryAfter?: number;
-  ui?: boolean; rawBody?: boolean; emptyBody?: boolean; repeatMessageEnd?: boolean | (() => void); errorText?: string; failures?: number;
+  ui?: boolean; rawBody?: boolean; emptyBody?: boolean; errorText?: string; failures?: number;
+  repeatMessageEnd?: boolean | ((message: AssistantMessage) => AssistantMessage | void);
+  terminalDiagnostics?: AssistantMessage["diagnostics"];
   failedResponse?: (attempt: number) => AssistantMessage;
   onWidget?: (lines: string[] | undefined) => void;
 } = {}) {
@@ -105,8 +107,10 @@ async function setup(t: TestContext, extension: ExtensionFactory, options: {
         const failed = requests.length <= (options.failures ?? 1);
         const message = (failed ? options.failedResponse?.(requests.length) : undefined) ?? response(failed, options.errorText);
         stream.push({ type: "start", partial: message });
-        if (message.stopReason === "error") stream.push({ type: "error", reason: "error", error: message });
-        else stream.push({ type: "done", reason: "stop", message });
+        if (message.stopReason === "error") {
+          const error = options.terminalDiagnostics ? { ...message, diagnostics: options.terminalDiagnostics } : message;
+          stream.push({ type: "error", reason: "error", error });
+        } else stream.push({ type: "done", reason: "stop", message });
       });
       return stream;
     } }),
@@ -134,10 +138,13 @@ async function setup(t: TestContext, extension: ExtensionFactory, options: {
           return (event: string, handler: (...args: unknown[]) => unknown, ...rest: unknown[]) => {
             const wrapped = event !== "message_end" ? handler : async (...args: unknown[]) => {
               const result = await handler(...args);
-              const input = args[0] as { message: { role: string; stopReason?: string } };
+              const input = args[0] as { message: AssistantMessage };
               if (input.message.role === "assistant" && input.message.stopReason === "error") {
                 await sleep(100);
-                if (typeof options.repeatMessageEnd === "function") options.repeatMessageEnd();
+                if (typeof options.repeatMessageEnd === "function") {
+                  const message = options.repeatMessageEnd(input.message);
+                  if (message) args[0] = { ...input, message };
+                }
                 await handler(...args);
               }
               return result;
@@ -192,6 +199,44 @@ for (const example of [
     }
   });
 }
+
+test("no-regeneration diagnostics prevent replay after partial SSE output", async (t) => {
+  const errorText = "Responses SSE stream interrupted after partial output. Automatic replay stopped.";
+  const diagnostic = { type: "provider_response_no_regeneration", timestamp: 1 };
+  const { session, requests } = await setup(t, () => {}, {
+    maxRetries: 1,
+    failedResponse: () => ({ ...response(true, errorText), content: [{ type: "text", text: "partial" }] }),
+    terminalDiagnostics: [{ ...diagnostic }],
+  });
+  await session.prompt("Exercise partial SSE output.");
+  assert.equal(requests.length, 1);
+  const last = session.messages.at(-1);
+  assert.ok(last?.role === "assistant");
+  assert.equal(last.stopReason, "error");
+  assert.equal(last.errorMessage, errorText);
+  assert.deepEqual(last.diagnostics, [diagnostic]);
+  assert.deepEqual(last.content, [{ type: "text", text: "partial" }]);
+});
+
+test("a no-regeneration duplicate clears the pending native retry countdown", async (t) => {
+  const errorText = 'Error: openai-api-extension API error (429): {"retry_after":1}';
+  assert.ok(isRetryableAssistantError(response(true, errorText)));
+  let duplicates = 0;
+  let elapsed = 0;
+  t.mock.method(performance, "now", () => elapsed);
+  const { session, requests, widgets } = await setup(t, () => {}, {
+    errorText, ui: true,
+    repeatMessageEnd(message) {
+      duplicates++;
+      return { ...message, diagnostics: [{ type: "provider_response_no_regeneration", timestamp: 1 }] };
+    },
+    onWidget() { elapsed += 1_000; },
+  });
+  await session.prompt("Retry the marked duplicate without a countdown.");
+  assert.equal(duplicates, 1);
+  assert.equal(requests.length, 2);
+  assert.deepEqual(widgets, []);
+});
 
 test("native retry removes the failed response before the next extension context boundary", async (t) => {
   let failedAt = 0;

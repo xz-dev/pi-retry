@@ -330,6 +330,8 @@ The original error text SHALL remain visible. Classification SHALL be idempotent
 
 A finalized assistant error matching an active compact rule SHALL be made recognizable to Pi as context overflow, preserving the original error text, unless Pi already recognizes the overflow or the error is protected. A compact match SHALL NOT become an ordinary retry through an include rule, even when both lists match or ordinary retry is disabled. Neither configured waits nor server retry hints SHALL add a cooldown to compaction recovery.
 
+If any diagnostic on a finalized assistant error has type `provider_response_no_regeneration`, the extension SHALL NOT add a retry hint, cooldown, or context-overflow marker or override Pi's native policy.
+
 Quota, usage-limit, budget, billing, payment, account-balance, exhausted-credit, and spending-limit failures SHALL remain excluded from additional retry and compact classification and extension cooldowns. Pi SHALL own compaction, its enablement setting, and its bounded recovery retry; the extension SHALL NOT bypass that setting or start an independent compaction loop.
 
 #### Scenario: Recover a configured input-limit error

@@ -104,11 +104,16 @@ function matches(message: AssistantMessage, values: IncludeRule[]): boolean {
   return values.some((value) => error.includes(matchText(value).toLowerCase()));
 }
 
+function isProtectedError(message: AssistantMessage): boolean {
+  return PROTECTED_LIMIT_PATTERN.test(message.errorMessage ?? "") ||
+    message.diagnostics?.some((entry) => entry.type === "provider_response_no_regeneration") === true;
+}
+
 export function normalizeContextOverflow(
   message: AssistantMessage,
   compact: string[],
 ): AssistantMessage | undefined {
-  if (PROTECTED_LIMIT_PATTERN.test(message.errorMessage ?? "")) return;
+  if (isProtectedError(message)) return;
   if (!matches(message, compact) || isContextOverflow(message)) return;
 
   return {
@@ -126,7 +131,7 @@ function canRecover(
   excluded: string[],
 ): boolean {
   if (config.disabled || !retryEnabled || message.stopReason !== "error" || !message.errorMessage) return false;
-  if (PROTECTED_LIMIT_PATTERN.test(message.errorMessage)) return false;
+  if (isProtectedError(message)) return false;
   if (matches(message, config.exclude) || matches(message, config.compact) || isContextOverflow(message)) return false;
   const error = message.errorMessage.toLowerCase();
   return !excluded.some((pattern) => pattern.trim() && error.includes(pattern.trim().toLowerCase()));
@@ -372,6 +377,11 @@ export default function retry(pi: ExtensionAPI, agentDir = getAgentDir(), option
 
   pi.on("message_end", (event, ctx) => {
     if (event.message.role !== "assistant") return;
+    if (event.message.stopReason === "error" && isProtectedError(event.message)) {
+      previous = undefined;
+      assistantStarted = false;
+      return;
+    }
     const observedAt = Date.now();
     const since = performance.now();
     const settings = retrySettings(ctx, agentDir);
