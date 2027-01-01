@@ -139,7 +139,7 @@ A finalized assistant error is marked for Pi's native retry only when all of the
 - Pi does not already classify the error as retryable and pi-retry has not already marked it;
 - the error is not protected (including quota, usage-limit, budget, billing, or payment failures), a context overflow, a compact match, or excluded by Pi's exposed native policy.
 
-If any diagnostic has type `provider_response_no_regeneration`, pi-retry adds no retry hint, cooldown, or context-overflow marker. Pi's native policy still applies.
+When a provider stops its own replay after partial output, Pi can still retry the request. A new attempt can repeat output or incur another charge. To suppress pi-retry hints and waits for these errors, add `"Automatic replay stopped"` to `exclude`. Pi's native policy still applies.
 
 Active `compact` matches are independent of retry configuration and never become ordinary retries or acquire ordinary retry cooldowns. Pi owns compaction and its bounded retry. Quota/billing protections, disabled retry, and Pi's native retry exclusions are not overridden by any waiting source.
 
