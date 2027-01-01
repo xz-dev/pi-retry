@@ -105,8 +105,7 @@ function matches(message: AssistantMessage, values: IncludeRule[]): boolean {
 }
 
 function isProtectedError(message: AssistantMessage): boolean {
-  return PROTECTED_LIMIT_PATTERN.test(message.errorMessage ?? "") ||
-    message.diagnostics?.some((entry) => entry.type === "provider_response_no_regeneration") === true;
+  return PROTECTED_LIMIT_PATTERN.test(message.errorMessage ?? "");
 }
 
 export function normalizeContextOverflow(

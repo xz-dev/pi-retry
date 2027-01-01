@@ -200,25 +200,29 @@ for (const example of [
   });
 }
 
-test("no-regeneration diagnostics prevent replay after partial SSE output", async (t) => {
-  const errorText = "Responses SSE stream interrupted after partial output. Automatic replay stopped.";
-  const diagnostic = { type: "provider_response_no_regeneration", timestamp: 1 };
-  const { session, requests } = await setup(t, () => {}, {
-    maxRetries: 1,
-    failedResponse: () => ({ ...response(true, errorText), content: [{ type: "text", text: "partial" }] }),
-    terminalDiagnostics: [{ ...diagnostic }],
+for (const example of [
+  { name: "WS", transport: "WS", requests: 2 },
+  { name: "SSE", transport: "SSE", requests: 2 },
+  { name: "excluded WS", transport: "WS", config: { exclude: ["Automatic replay stopped"] }, requests: 1 },
+  { name: "WS with Pi retry off", transport: "WS", retryEnabled: false, requests: 1 },
+]) {
+  test(`partial output follows retry policy: ${example.name}`, async (t) => {
+    const errorText = `Error: Responses ${example.transport} stream interrupted after partial output. Automatic replay stopped.`;
+    const { session, requests } = await setup(t, () => {}, {
+      config: example.config, retryEnabled: example.retryEnabled,
+      failedResponse: () => ({ ...response(true, errorText), content: [{ type: "text", text: "partial" }] }),
+      terminalDiagnostics: [{ type: "provider_response_no_regeneration", timestamp: 1 }],
+    });
+    await session.prompt("Exercise partial output.");
+    assert.equal(requests.length, example.requests);
+    const last = session.messages.at(-1);
+    assert.ok(last?.role === "assistant");
+    assert.equal(last.stopReason, example.requests === 2 ? "stop" : "error");
+    if (example.requests === 1) assert.equal(last.errorMessage, errorText);
   });
-  await session.prompt("Exercise partial SSE output.");
-  assert.equal(requests.length, 1);
-  const last = session.messages.at(-1);
-  assert.ok(last?.role === "assistant");
-  assert.equal(last.stopReason, "error");
-  assert.equal(last.errorMessage, errorText);
-  assert.deepEqual(last.diagnostics, [diagnostic]);
-  assert.deepEqual(last.content, [{ type: "text", text: "partial" }]);
-});
+}
 
-test("a no-regeneration duplicate clears the pending native retry countdown", async (t) => {
+test("a duplicate with new diagnostics keeps one native retry countdown", async (t) => {
   const errorText = 'Error: openai-api-extension API error (429): {"retry_after":1}';
   assert.ok(isRetryableAssistantError(response(true, errorText)));
   let duplicates = 0;
@@ -232,10 +236,10 @@ test("a no-regeneration duplicate clears the pending native retry countdown", as
     },
     onWidget() { elapsed += 1_000; },
   });
-  await session.prompt("Retry the marked duplicate without a countdown.");
+  await session.prompt("Retry the marked duplicate once.");
   assert.equal(duplicates, 1);
   assert.equal(requests.length, 2);
-  assert.deepEqual(widgets, []);
+  assertCountdownWidgets(widgets);
 });
 
 test("native retry removes the failed response before the next extension context boundary", async (t) => {

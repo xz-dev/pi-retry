@@ -255,34 +255,27 @@ test("normalizes configured compact strings for native compaction recovery", (t)
   );
 });
 
-test("no-regeneration diagnostics protect against hints, waits and compact rules", () => {
-  const match = "Responses WS stream interrupted after partial output. Automatic replay stopped.";
+test("provider diagnostics do not override user rules or get stripped from hints", () => {
+  const match = "Automatic replay stopped";
   const config = { ...includeOnly, include: [{ match, waitMs: 100 }] };
-  const other = { type: "provider_network_recovery_exhausted", timestamp: 1 };
-  const protectedEntry = { type: "provider_response_no_regeneration", timestamp: 2 };
-  const message = errorMessage(match);
+  const message = errorMessage("Error: Responses WS stream interrupted after partial output. Automatic replay stopped.");
+  message.diagnostics = [{ type: "provider_response_no_regeneration", timestamp: 1 }];
   assert.equal(isRetryableAssistantError(message), false);
-  for (const diagnostics of [undefined, [other]]) {
-    const control = { ...message, diagnostics };
-    assert.ok(classifyError(control, expectedDefaults, true));
-    assert.ok(classifyError(control, config, true));
-    assert.equal(selectWaitMs(control, config, true), 100);
-    assert.ok(normalizeContextOverflow(control, [match]));
-  }
-  message.diagnostics = [other, protectedEntry, { type: "later", timestamp: 3 }];
-  assert.equal(classifyError(message, expectedDefaults, true), undefined);
-  assert.equal(classifyError(message, config, true), undefined);
-  assert.equal(selectWaitMs(message, config, true), undefined);
-  assert.equal(normalizeContextOverflow(message, [match]), undefined);
+  assert.equal(classifyError(message, includeOnly, true), undefined);
+  assert.equal(classifyError(message, config, true, [match]), undefined);
+  const marked = classifyError(message, config, true);
+  assert.ok(marked && isRetryableAssistantError(marked));
+  assert.deepEqual(marked.diagnostics, message.diagnostics);
+  assert.equal(selectWaitMs(marked, config, true), 100);
+  assert.ok(normalizeContextOverflow(message, [match]));
 });
 
-test("no-regeneration diagnostics suppress server waits without vetoing native retry", () => {
+test("native retry keeps the server wait without an extra hint", () => {
   const message = gatewayError({ retry_after: 1 });
-  assert.equal(selectWaitMs(message, expectedDefaults, true), 1000);
   message.diagnostics = [{ type: "provider_response_no_regeneration", timestamp: 1 }];
   assert.ok(isRetryableAssistantError(message));
   assert.equal(classifyError(message, expectedDefaults, true), undefined);
-  assert.equal(selectWaitMs(message, expectedDefaults, true), undefined);
+  assert.equal(selectWaitMs(message, expectedDefaults, true), 1000);
 });
 
 test("does not override quota, billing, usage-limit, or context-overflow errors", () => {
